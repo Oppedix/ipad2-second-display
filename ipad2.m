@@ -1,0 +1,1090 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 Oppedix
+//
+// iPad 2 come secondo monitor via cavo USB, senza app né jailbreak sull'iPad e senza catturare lo schermo.
+// macOS lo tratta come schermo esteso AirPlay: un ricevitore locale (uxplay/) riceve il video, qui si decodifica, si
+// cerca cosa è cambiato e si manda all'iPad come JPEG -> Web Inspector di Safari (servizio USB di iOS) -> pagina
+//
+// Uso:   apri «iPad 2» sul Mac e tocca «Mac» sulla Home dell'iPad. Chiudi la finestra sul Mac: tutto si spegne.
+// Una volta sola, sull'iPad: Impostazioni > Safari > Avanzate > Ispettore web; Generali > Blocco automatico > Mai;
+//        icona «Mac» dal profilo Mac.mobileconfig (solo un collegamento, nessun permesso).
+// Una volta sola, sul Mac: Accessibilità, per il tocco e per collegare lo schermo da soli.
+// Build: make install     Prova: make check
+#import <AppKit/AppKit.h>
+#import <CoreAudio/CoreAudio.h>
+#import <ImageIO/ImageIO.h>
+#import <VideoToolbox/VideoToolbox.h>
+#import <dlfcn.h>
+#import <pthread/qos.h>
+#import <sys/socket.h>
+#import "raop.h"
+#import "dnssd.h"
+
+#define NAME "iPad 2"
+#define MAC "02:69:50:61:64:32" // identità del ricevitore, inventata ma fissa: macOS ricorda la disposizione
+#define ROUGH 0.35  // qualità JPEG mentre quasi tutto lo schermo si muove
+#define FINE 0.8    // qualità normale, e del ritocco appena il movimento si ferma
+// differenza per canale (su 255) da ignorare, dovuta alla compressione video di AirPlay
+#define MOVING 10 // in movimento: inseguire il rumore costerebbe il triplo dei dati
+#define STILL 0   // ritocco quando tutto si ferma: esatto, così a riposo il confronto salta righe intere
+
+// --- API private di macOS: dispositivi iOS via USB ------------------------------------------
+typedef const void *AMDevice;
+struct AMNote { AMDevice device; unsigned msg; };
+static int (*AMDeviceConnect)(AMDevice), (*AMDeviceDisconnect)(AMDevice), (*AMDeviceIsPaired)(AMDevice),
+    (*AMDevicePair)(AMDevice), (*AMDeviceValidatePairing)(AMDevice), (*AMDeviceStartSession)(AMDevice),
+    (*AMDeviceStopSession)(AMDevice),
+    (*AMDeviceSecureStartService)(AMDevice, CFStringRef, CFDictionaryRef, void **),
+    (*AMDServiceConnectionSend)(void *, const void *, size_t),
+    (*AMDServiceConnectionReceive)(void *, void *, size_t),
+    (*AMDServiceConnectionGetSocket)(void *),
+    (*AMDeviceNotificationSubscribe)(void (*)(struct AMNote *, void *), unsigned, unsigned, void *, void **);
+static CFTypeRef (*AMDeviceCopyValue)(AMDevice, CFStringRef, CFStringRef);
+static void (*AMDServiceConnectionInvalidate)(void *);
+
+static BOOL LoadMobileDevice(void) {
+    void *h = dlopen("/System/Library/PrivateFrameworks/MobileDevice.framework/MobileDevice", RTLD_NOW);
+#define LOAD(f) if (!h || !(f = dlsym(h, #f))) return NO
+    LOAD(AMDeviceConnect); LOAD(AMDeviceDisconnect); LOAD(AMDeviceIsPaired); LOAD(AMDevicePair);
+    LOAD(AMDeviceValidatePairing); LOAD(AMDeviceStartSession); LOAD(AMDeviceStopSession);
+    LOAD(AMDeviceSecureStartService); LOAD(AMDServiceConnectionSend); LOAD(AMDServiceConnectionReceive);
+    LOAD(AMDeviceNotificationSubscribe); LOAD(AMDeviceCopyValue); LOAD(AMDServiceConnectionInvalidate); LOAD(AMDServiceConnectionGetSocket);
+    return YES;
+}
+
+// --- Finestra: Mac e iPad con in mezzo lo stato, cosa fare, e un pulsante solo quando serve ----
+static BOOL gItalian;
+#define L(it, en) (gItalian ? it : en)
+static NSImageView *gState, *gCable[2];
+static NSTextField *gTitle, *gHint;
+static NSButton *gButton;
+static volatile BOOL gQuit;
+
+static NSImage *Symbol(NSString *name, double size, NSFontWeight weight) {
+    return [[NSImage imageWithSystemSymbolName:name accessibilityDescription:nil]
+        imageWithSymbolConfiguration:[NSImageSymbolConfiguration configurationWithPointSize:size weight:weight]];
+}
+static void Status(NSString *symbol, NSColor *color, NSString *title, NSString *hint, NSString *button, SEL action) {
+    static NSString *last;
+    if ([title isEqual:last]) return;
+    last = title;
+    fprintf(stderr, "%s\n", title.UTF8String);
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [gState setSymbolImage:Symbol(symbol, 24, NSFontWeightSemibold) withContentTransition:[NSSymbolReplaceContentTransition transition]];
+        gState.contentTintColor = gCable[0].contentTintColor = gCable[1].contentTintColor = color;
+        gTitle.stringValue = title;
+        gHint.stringValue = hint;
+        gButton.hidden = !button;
+        gButton.title = button ?: @"";
+        gButton.action = action;
+        [gState.window setContentSize:gState.window.contentView.fittingSize]; // alta quanto serve
+    });
+}
+static NSTextField *Label(NSFont *font, NSColor *color) {
+    NSTextField *l = [NSTextField wrappingLabelWithString:@""];
+    l.font = font;
+    l.textColor = color;
+    l.alignment = NSTextAlignmentCenter;
+    l.selectable = NO;
+    l.preferredMaxLayoutWidth = 280;
+    return l;
+}
+static NSWindow *StatusWindow(void) {
+    NSImageView *mac = [NSImageView imageViewWithImage:Symbol(@"laptopcomputer", 44, NSFontWeightLight)];
+    NSImageView *ipad = [NSImageView imageViewWithImage:Symbol(@"ipad.gen1.landscape", 42, NSFontWeightLight)];
+    for (int i = 0; i < 2; i++) gCable[i] = [NSImageView imageViewWithImage:Symbol(@"ellipsis", 17, NSFontWeightBold)];
+    gState = [NSImageView new];
+    [gState.widthAnchor constraintEqualToConstant:34].active = YES; // simboli diversi, stesso posto
+    [gState.heightAnchor constraintEqualToConstant:34].active = YES;
+    NSStackView *link = [NSStackView stackViewWithViews:@[mac, gCable[0], gState, gCable[1], ipad]];
+    link.spacing = 9;
+    [mac.widthAnchor constraintEqualToAnchor:ipad.widthAnchor].active = YES; // lo stato resta in centro
+    gTitle = Label([NSFont systemFontOfSize:17 weight:NSFontWeightSemibold], NSColor.labelColor);
+    gHint = Label([NSFont systemFontOfSize:13], NSColor.secondaryLabelColor);
+    gButton = [NSButton buttonWithTitle:@"" target:NSApp.delegate action:NULL];
+    gButton.controlSize = NSControlSizeLarge;
+    gButton.hidden = YES;
+
+    NSStackView *all = [NSStackView stackViewWithViews:@[link, gTitle, gHint, gButton]];
+    all.orientation = NSUserInterfaceLayoutOrientationVertical;
+    all.spacing = 5;
+    [all setCustomSpacing:18 afterView:link];
+    [all setCustomSpacing:16 afterView:gHint];
+    all.edgeInsets = NSEdgeInsetsMake(44, 24, 28, 24);
+    [all.widthAnchor constraintEqualToConstant:340].active = YES;
+
+    NSWindow *w = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 340, 200)
+        styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskFullSizeContentView
+        backing:NSBackingStoreBuffered defer:NO];
+    w.title = @NAME;
+    w.titleVisibility = NSWindowTitleHidden;
+    w.titlebarAppearsTransparent = YES;
+    w.movableByWindowBackground = YES;
+    w.contentView = all;
+    return w;
+}
+
+// --- Confronto tra fotogrammi: cosa è cambiato davvero e cosa si è solo spostato -------------
+#undef B
+#define B 16      // lato del blocco in pixel, lo stesso dei blocchi JPEG
+#define ZONES 4   // zone al massimo per aggiornamento
+typedef struct { int x0, y0, x1, y1, used; } Box; // used: pixel davvero cambiati al suo interno
+typedef struct { Box zones[ZONES]; int count; Box moved; int dy; } Delta; // dy != 0: moved va riempita con le righe che stavano dy più in basso
+typedef struct { const uint8_t *px; size_t stride; } Pixels;
+
+static int Area(Box b) { return (b.x1 - b.x0) * (b.y1 - b.y0); }
+static Box Join(Box a, Box b) { return (Box){MIN(a.x0, b.x0), MIN(a.y0, b.y0), MAX(a.x1, b.x1), MAX(a.y1, b.y1), a.used + b.used}; }
+
+static inline BOOL Same(const uint8_t *a, const uint8_t *b, int n, uint8_t tolerance) {
+    uint8_t bad = 0;
+    for (int i = 0; i < n; i++) bad |= (uint8_t)(a[i] > b[i] ? a[i] - b[i] : b[i] - a[i]) > tolerance; // il compilatore la fa a 16 byte per volta
+    return !bad;
+}
+// Segna i blocchi di r in cui cur differisce da prev spostato di dy righe; restituisce quanti sono.
+static int Changed(Pixels prev, Pixels cur, Box r, int dy, int tolerance, uint8_t *map, int cols) {
+    int total = 0;
+    for (int by = r.y0 / B; by * B < r.y1; by++) {
+        BOOL equal = YES; // di solito quasi tutto lo schermo è fermo: prima un confronto veloce di righe intere
+        for (int y = MAX(by * B, r.y0); equal && y < MIN(by * B + B, r.y1); y++)
+            equal = y + dy >= r.y0 && y + dy < r.y1 && !memcmp(cur.px + y * cur.stride + r.x0 * 4, prev.px + (y + dy) * prev.stride + r.x0 * 4, (r.x1 - r.x0) * 4);
+        if (equal) { memset(map + by * cols + r.x0 / B, 0, (r.x1 - 1) / B - r.x0 / B + 1); continue; }
+        for (int bx = r.x0 / B; bx * B < r.x1; bx++) {
+            int x = MAX(bx * B, r.x0), n = (MIN(bx * B + B, r.x1) - x) * 4;
+            BOOL same = YES;
+            for (int y = MAX(by * B, r.y0); same && y < MIN(by * B + B, r.y1); y++)
+                same = y + dy >= r.y0 && y + dy < r.y1 && Same(cur.px + y * cur.stride + x * 4, prev.px + (y + dy) * prev.stride + x * 4, n, tolerance);
+            total += map[by * cols + bx] = !same;
+        }
+    }
+    return total;
+}
+// Spostamento verticale di r, votato dai tratti di riga riconoscibili (unici); 0 se non è uno scorrimento.
+// A tratti e non a righe intere: basta un pixel ritoccato dalla compressione, o il cursore, per rovinare una riga.
+static int FindScroll(Pixels prev, Pixels cur, Box r) {
+    enum { SLOTS = 1 << 15, PIECE = 64, MAXH = 4096 };
+    static struct { uint64_t h; int row, seen; } table[SLOTS]; // usata solo dal thread di invio
+    static int votes[2 * MAXH];
+    int h = r.y1 - r.y0, pieces = (r.x1 - r.x0) / PIECE;
+    if (h < 96 || h >= MAXH || pieces < 2 || h * pieces > SLOTS / 2) return 0;
+    memset(table, 0, sizeof table); memset(votes, 0, sizeof votes);
+    int best = 0, matched = 0;
+    for (int pass = 0; pass < 2; pass++) for (int y = r.y0; y < r.y1; y++) for (int k = 0; k < pieces; k++) {
+        const uint32_t *w = (const uint32_t *)((pass ? cur.px + y * cur.stride : prev.px + y * prev.stride)) + r.x0 + k * PIECE;
+        uint64_t id = 1469598103934665603ULL + k; // k: un tratto si confronta solo con quelli della sua colonna
+        for (int x = 0; x < PIECE; x += 2) id = (id ^ (w[x] & 0xf0f0f0)) * 1099511628211ULL; // il rumore sta nei bit bassi
+        int i = (id ^ id >> 32) % SLOTS;
+        while (table[i].seen && table[i].h != id) i = (i + 1) % SLOTS;
+        if (!pass) { table[i].h = id; table[i].row = y; table[i].seen++; continue; }
+        if (table[i].seen != 1) continue;
+        matched++;
+        int v = table[i].row - y + MAXH;
+        if (++votes[v] > votes[best]) best = v;
+    }
+    return votes[best] >= 8 && votes[best] * 3 > matched ? best - MAXH : 0; // se conviene davvero lo verifica Compare
+}
+// w, h: schermo. r: zona da controllare. count == 0 e dy == 0: identici.
+static Delta Compare(Pixels prev, Pixels cur, int w, int h, Box r, int tolerance) {
+    Delta d = {.count = 0};
+    int cols = (w + B - 1) / B, rows = (h + B - 1) / B;
+    uint8_t map[rows * cols], moved[rows * cols];
+    memset(map, 0, sizeof map);
+    int changed = Changed(prev, cur, r, 0, tolerance, map, cols);
+    if (!changed) return d;
+    Box all = {w, h, 0, 0};
+    for (int y = 0; y < rows; y++) for (int x = 0; x < cols; x++)
+        if (map[y * cols + x]) all = Join(all, (Box){x * B, y * B, MIN(w, x * B + B), MIN(h, y * B + B)});
+    int dy = FindScroll(prev, cur, all);
+    if (dy) {
+        memset(moved, 0, sizeof moved);
+        if (Changed(prev, cur, all, dy, tolerance, moved, cols) * 3 < changed * 2) { d.dy = dy; d.moved = all; memcpy(map, moved, sizeof map); }
+    }
+    // righe di blocchi contigui, poi unite finché conviene: per l'iPad una zona in più costa come 1/12 di schermo
+    Box list[rows * cols]; int n = 0;
+    for (int y = 0; y < rows; y++) for (int x = 0; x < cols; x++) {
+        if (!map[y * cols + x]) continue;
+        int e = x;
+        while (e + 1 < cols && map[y * cols + e + 1]) e++;
+        Box run = {x * B, y * B, MIN(w, (e + 1) * B), MIN(h, y * B + B)};
+        run.used = Area(run);
+        int k = 0;
+        while (k < n && !(list[k].x0 == run.x0 && list[k].x1 == run.x1 && list[k].y1 == run.y0)) k++;
+        if (k < n) list[k] = Join(list[k], run); else list[n++] = run;
+        x = e;
+    }
+    while (n > 1) {
+        int bi = 0, bj = 1, waste = INT_MAX;
+        if (n > 64) waste = 0; // troppi frammenti: si uniscono i primi due senza cercare la coppia migliore
+        else for (int i = 0; i < n; i++) for (int j = i + 1; j < n; j++) {
+            Box u = Join(list[i], list[j]);
+            int c = Area(u) - u.used;
+            if (c < waste) { waste = c; bi = i; bj = j; }
+        }
+        if (n <= ZONES && waste > w * h / 12) break;
+        list[bi] = Join(list[bi], list[bj]);
+        list[bj] = list[--n];
+    }
+    int sum = 0;
+    Box whole = {w, h, 0, 0};
+    for (int i = 0; i < n; i++) { sum += Area(list[i]); whole = Join(whole, list[i]); }
+    if (n > 1 && sum * 3 > Area(whole) * 2) { list[0] = whole; n = 1; } // si toccano o si sovrappongono: una sola costa meno
+    memcpy(d.zones, list, n * sizeof(Box));
+    d.count = n;
+    return d;
+}
+
+// Porta model (ciò che mostra l'iPad) allo stato nuovo: le stesse mosse che farà la pagina.
+static void Apply(uint8_t *model, size_t stride, Pixels cur, Delta d) {
+    int n = (d.moved.x1 - d.moved.x0) * 4, h = d.moved.y1 - d.moved.y0 - abs(d.dy);
+    if (d.dy) for (int i = 0; i < h; i++) {
+        int y = d.dy > 0 ? d.moved.y0 + i : d.moved.y1 - 1 - i;
+        memmove(model + y * stride + d.moved.x0 * 4, model + (y + d.dy) * stride + d.moved.x0 * 4, n);
+    }
+    for (int i = 0; i < d.count; i++) for (int y = d.zones[i].y0; y < d.zones[i].y1; y++)
+        memcpy(model + y * stride + d.zones[i].x0 * 4, cur.px + y * cur.stride + d.zones[i].x0 * 4, (d.zones[i].x1 - d.zones[i].x0) * 4);
+}
+
+// --- Schermo AirPlay ------------------------------------------------------------------------
+@interface Screen : NSObject
+@property(readonly) BOOL running; // macOS sta usando questo schermo
+@end
+@implementation Screen {
+    raop_t *_raop;
+    dnssd_t *_dns;
+    CMVideoFormatDescriptionRef _format;
+    VTDecompressionSessionRef _decoder;
+    dispatch_semaphore_t _ready;
+    CGColorSpaceRef _srgb;
+    CVPixelBufferRef _latest, _shown; // da consegnare; ultimo consegnato, tenuto per il ritocco
+    uint8_t *_model; // ciò che mostra l'iPad. Si confronta con questo e non col fotogramma prima, o le tolleranze si sommerebbero
+    int _w, _h;
+    BOOL _whole;     // il prossimo invio è lo schermo intero
+    CGRect _rough;   // zona consegnata in bassa qualità, da ritoccare
+    CFAbsoluteTime _lastBig, _lastFrame;
+}
+static void Nothing(void *c) {}
+static void NoAudio(void *c, raop_ntp_t *n, audio_decode_struct *d) {}
+static double NoVolume(void *c) { return -144; }
+static void NoReset(void *c, int reason) {}
+static void NoVideoReset(void *c, reset_type_t type) {}
+static void NoLog(void *c, int level, const char *message) {}
+static int OnlyH264(void *c, video_codec_t codec, unsigned short sw, unsigned short sh, unsigned short x, unsigned short y, unsigned short w, unsigned short h) {
+    return codec == VIDEO_CODEC_H265 ? -1 : 0;
+}
+static void Running(void *c, bool on) {
+    Screen *s = (__bridge Screen *)c;
+    s->_running = on;
+    s->_whole = YES;
+}
+static void Video(void *c, raop_ntp_t *n, video_decode_struct *v) { [(__bridge Screen *)c decode:v->data length:v->data_len]; }
+static void Decoded(void *c, void *frame, OSStatus status, VTDecodeInfoFlags flags, CVImageBufferRef image, CMTime pts, CMTime duration) {
+    Screen *s = (__bridge Screen *)c;
+    if (status || !image) return;
+    @synchronized(s) { CVPixelBufferRelease(s->_latest); s->_latest = CVPixelBufferRetain(image); }
+    dispatch_semaphore_signal(s->_ready);
+}
+
+- (instancetype)initWithWidth:(unsigned)w height:(unsigned)h {
+    self = [super init];
+    _w = w; _h = h; _whole = YES;
+    _model = calloc(w * h, 4);
+    _ready = dispatch_semaphore_create(0);
+    _rough = CGRectNull;
+    _srgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ ntp_global_init(); });
+
+    int error = 0;
+    const char mac[6] = {0x02, 0x69, 0x50, 0x61, 0x64, 0x32}; // MAC
+    _dns = dnssd_init(NAME, strlen(NAME), mac, sizeof mac, 0, &error);
+    if (!_dns || error) return nil;
+    const int off[] = {0, 3, 4, 8, 23, 24, 26, 29, 31, 42}; // solo schermo in H.264, niente video in streaming
+    for (int i = 0; i < sizeof off / sizeof *off; i++) dnssd_set_airplay_features(_dns, off[i], 0);
+    raop_callbacks_t cb = {
+        .cls = (__bridge void *)self, .video_process = Video, .mirror_video_running = Running, .video_set_codec_and_size = OnlyH264,
+        .audio_process = NoAudio, .audio_set_client_volume = NoVolume, .audio_flush = Nothing, .audio_stop_coverart_rendering = Nothing,
+        .conn_init = Nothing, .conn_destroy = Nothing, .conn_feedback = Nothing, .conn_reset = NoReset,
+        .video_reset = NoVideoReset, .video_flush = Nothing, .video_pause = Nothing, .video_resume = Nothing,
+    };
+    if (!(_raop = raop_init(&cb))) return nil;
+    raop_set_log_callback(_raop, NoLog, NULL);
+    if (raop_init2(_raop, 0, MAC, "")) return nil;
+    raop_set_dnssd(_raop, _dns);
+    raop_set_plist(_raop, "width", w); raop_set_plist(_raop, "height", h);
+    raop_set_plist(_raop, "refreshRate", 60); raop_set_plist(_raop, "maxFPS", 60); raop_set_plist(_raop, "overscanned", 0);
+    unsigned short tcp[2] = {0}, udp[3] = {0}, port = 0;
+    raop_set_tcp_ports(_raop, tcp); raop_set_udp_ports(_raop, udp);
+    if (raop_start_httpd(_raop, &port) < 0) return nil;
+    raop_set_port(_raop, port);
+    return dnssd_register_raop(_dns, port) || dnssd_register_airplay(_dns, port) ? nil : self;
+}
+// Un fotogramma H.264: pezzi (NAL) separati da 00 00 00 01. VideoToolbox vuole invece la lunghezza davanti a ogni pezzo.
+- (void)decode:(uint8_t *)data length:(int)length {
+    const uint8_t mark[4] = {0, 0, 0, 1};
+    const uint8_t *sets[2] = {0}; // SPS e PPS: descrivono il video, arrivano prima dei fotogrammi chiave
+    size_t sizes[2] = {0};
+    NSMutableData *body = [NSMutableData dataWithCapacity:length];
+    uint8_t *end = data + length, *nal = memmem(data, length, mark, 4);
+    while (nal) {
+        nal += 4;
+        uint8_t *next = memmem(nal, end - nal, mark, 4);
+        uint32_t size = (uint32_t)((next ?: end) - nal), big = htonl(size);
+        int kind = size ? nal[0] & 31 : 0;
+        if (kind == 7 || kind == 8) { sets[kind - 7] = nal; sizes[kind - 7] = size; }
+        else if (size) { [body appendBytes:&big length:4]; [body appendBytes:nal length:size]; }
+        nal = next;
+    }
+    if (sets[0] && sets[1]) {
+        CMVideoFormatDescriptionRef format = NULL;
+        CMVideoFormatDescriptionCreateFromH264ParameterSets(NULL, 2, sets, sizes, 4, &format);
+        if (format && (!_decoder || !VTDecompressionSessionCanAcceptFormatDescription(_decoder, format))) {
+            [self stopDecoder];
+            VTDecompressionOutputCallbackRecord out = {Decoded, (__bridge void *)self};
+            VTDecompressionSessionCreate(NULL, format, NULL, (__bridge CFDictionaryRef)@{(id)kCVPixelBufferPixelFormatTypeKey : @(kCVPixelFormatType_32BGRA)}, &out, &_decoder);
+            if (_decoder) VTSessionSetProperty(_decoder, kVTDecompressionPropertyKey_RealTime, kCFBooleanTrue);
+        }
+        if (format) { if (_format) CFRelease(_format); _format = format; }
+    }
+    if (!_decoder || !body.length) return;
+    CMBlockBufferRef block = NULL;
+    CMSampleBufferRef sample = NULL;
+    size_t size = body.length;
+    CMBlockBufferCreateWithMemoryBlock(NULL, body.mutableBytes, size, kCFAllocatorNull, NULL, 0, size, 0, &block);
+    if (block) CMSampleBufferCreateReady(NULL, block, _format, 1, 0, NULL, 1, &size, &sample);
+    if (sample) VTDecompressionSessionDecodeFrame(_decoder, sample, 0, NULL, NULL); // sincrona: body resta valido
+    if (sample) CFRelease(sample);
+    if (block) CFRelease(block);
+}
+- (void)stopDecoder {
+    if (!_decoder) return;
+    VTDecompressionSessionInvalidate(_decoder);
+    CFRelease(_decoder);
+    _decoder = NULL;
+}
+- (CGDirectDisplayID)display {
+    CGDirectDisplayID ids[16];
+    uint32_t n = 0;
+    CGGetOnlineDisplayList(16, ids, &n);
+    for (uint32_t i = 0; i < n; i++) // 'aapl': lo schermo creato da AirPlay
+        if (CGDisplayVendorNumber(ids[i]) == 'aapl' && CGDisplayPixelsWide(ids[i]) == _w && CGDisplayPixelsHigh(ids[i]) == _h) return ids[i];
+    return 0;
+}
+- (CGPoint)origin { return CGDisplayBounds([self display]).origin; }
+- (BOOL)fits:(unsigned)w height:(unsigned)h { return _w == w && _h == h; }
+- (void)wake { dispatch_semaphore_signal(_ready); }
+- (void)redrawAll { _whole = YES; dispatch_semaphore_signal(_ready); }
+
+- (NSData *)jpeg:(Box)z quality:(double)q {
+    size_t stride = _w * 4;
+    CGDataProviderRef data = CGDataProviderCreateWithData(NULL, _model + z.y0 * stride + z.x0 * 4, stride * (z.y1 - z.y0 - 1) + (z.x1 - z.x0) * 4, NULL);
+    CGImageRef image = CGImageCreate(z.x1 - z.x0, z.y1 - z.y0, 8, 32, stride, _srgb, kCGImageAlphaNoneSkipFirst | kCGBitmapByteOrder32Little, data, NULL, false, kCGRenderingIntentDefault);
+    NSMutableData *jpeg = [NSMutableData data];
+    CGImageDestinationRef out = CGImageDestinationCreateWithData((__bridge CFMutableDataRef)jpeg, CFSTR("public.jpeg"), 1, NULL);
+    CGImageDestinationAddImage(out, image, (__bridge CFDictionaryRef)@{(id)kCGImageDestinationLossyCompressionQuality : @(q)});
+    CGImageDestinationFinalize(out);
+    CFRelease(out); CGImageRelease(image); CGDataProviderRelease(data);
+    return jpeg;
+}
+// JavaScript che aggiorna la pagina: eventuale spostamento (dy) e poi le zone nuove, tutto in un colpo solo.
+- (NSString *)update:(Delta)d quality:(double)q {
+    NSMutableString *js = [NSMutableString stringWithFormat:@"U([%d,%d,%d,%d,%d]", d.moved.x0, d.moved.y0, d.moved.x1 - d.moved.x0, d.moved.y1 - d.moved.y0, d.dy];
+    for (int i = 0; i < d.count; i++) {
+        Box z = d.zones[i];
+        [js appendFormat:@",%d,%d,'%@'", z.x0, z.y0, [[self jpeg:z quality:q] base64EncodedStringWithOptions:0]];
+    }
+    [js appendString:@")"];
+    return js;
+}
+// nil se non cambia nulla per un secondo, o se la pagina ha gesti da consegnare.
+- (NSString *)nextUpdate {
+    if (!CGRectIsNull(_rough) && CFAbsoluteTimeGetCurrent() - _lastBig > 0.2) {
+        CGRect r = _rough;
+        _rough = CGRectNull;
+        Delta d = {.count = 1, .zones = {{r.origin.x, r.origin.y, CGRectGetMaxX(r), CGRectGetMaxY(r)}}};
+        return [self update:d quality:FINE];
+    }
+    BOOL settle = dispatch_semaphore_wait(_ready, dispatch_time(DISPATCH_TIME_NOW, (_shown || !CGRectIsNull(_rough) ? 100 : 1000) * NSEC_PER_MSEC)) != 0;
+    if (settle && (!_shown || CFAbsoluteTimeGetCurrent() - _lastFrame < 0.25)) return nil;
+    CVPixelBufferRef frame = _shown;
+    if (settle) _shown = NULL; // il ritocco si fa una volta sola
+    else @synchronized(self) {
+        if (_latest) { CVPixelBufferRelease(_shown); frame = _shown = _latest; _latest = NULL; }
+        else if (!_whole) return nil; // un gesto, o un fotogramma già scartato perché vecchio
+    }
+    int w = _w, h = _h;
+    Delta d = {.count = 1, .zones = {{0, 0, w, h}}};
+    if (frame && CVPixelBufferGetWidth(frame) == w && CVPixelBufferGetHeight(frame) == h) {
+        if (!settle) _lastFrame = CFAbsoluteTimeGetCurrent();
+        CVPixelBufferLockBaseAddress(frame, kCVPixelBufferLock_ReadOnly);
+        Pixels cur = {CVPixelBufferGetBaseAddress(frame), CVPixelBufferGetBytesPerRow(frame)};
+        if (!_whole) d = Compare((Pixels){_model, w * 4}, cur, w, h, (Box){0, 0, w, h}, settle ? STILL : MOVING);
+        Apply(_model, w * 4, cur, d);
+        CVPixelBufferUnlockBaseAddress(frame, kCVPixelBufferLock_ReadOnly);
+    }
+    if (settle) CVPixelBufferRelease(frame);
+    _whole = NO;
+    if (!d.count && !d.dy) return nil;
+    int area = 0;
+    for (int i = 0; i < d.count; i++) area += Area(d.zones[i]);
+    double q = FINE;
+    if (area > w * h / 4) {
+        CFAbsoluteTime t = CFAbsoluteTimeGetCurrent();
+        if (t - _lastBig < 0.2) q = ROUGH;
+        _lastBig = t;
+    }
+    if (q == ROUGH) for (int i = 0; i < d.count; i++)
+        _rough = CGRectUnion(_rough, CGRectMake(d.zones[i].x0, d.zones[i].y0, d.zones[i].x1 - d.zones[i].x0, d.zones[i].y1 - d.zones[i].y0));
+    if (d.dy && !CGRectIsNull(_rough)) // la parte sgranata può essersi spostata con lo scorrimento
+        _rough = CGRectUnion(_rough, CGRectMake(d.moved.x0, d.moved.y0, d.moved.x1 - d.moved.x0, d.moved.y1 - d.moved.y0));
+    return [self update:d quality:q];
+}
+// Va chiamato: finché il ricevitore è acceso tiene in vita l'oggetto.
+- (void)close {
+    if (_dns) { dnssd_unregister_airplay(_dns); dnssd_unregister_raop(_dns); }
+    if (_raop) raop_destroy(_raop);
+    if (_dns) dnssd_destroy(_dns);
+    _raop = NULL; _dns = NULL; _running = NO;
+    [self stopDecoder];
+}
+- (void)dealloc {
+    if (_format) CFRelease(_format);
+    CVPixelBufferRelease(_latest); CVPixelBufferRelease(_shown); CGColorSpaceRelease(_srgb);
+    free(_model);
+}
+@end
+
+// --- Audio: macOS sposta l'uscita su ogni schermo AirPlay nuovo. L'iPad non suona: si rimette dov'era ----------------
+static void KeepAudio(void) {
+    for (int k = 0; k < 2; k++) {
+        AudioObjectPropertyAddress which = {k ? kAudioHardwarePropertyDefaultSystemOutputDevice : kAudioHardwarePropertyDefaultOutputDevice, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
+        __block AudioDeviceID good = 0;
+        void (^check)(UInt32, const AudioObjectPropertyAddress *) = ^(UInt32 n, const AudioObjectPropertyAddress *changed) {
+            AudioDeviceID now = 0;
+            UInt32 size = sizeof now;
+            AudioObjectGetPropertyData(kAudioObjectSystemObject, &which, 0, NULL, &size, &now);
+            CFStringRef name = NULL;
+            size = sizeof name;
+            AudioObjectPropertyAddress title = {kAudioObjectPropertyName, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
+            AudioObjectGetPropertyData(now, &title, 0, NULL, &size, &name);
+            if (![CFBridgingRelease(name) isEqual:@NAME]) good = now;
+            else if (good) AudioObjectSetPropertyData(kAudioObjectSystemObject, &which, 0, NULL, sizeof good, &good);
+        };
+        check(0, NULL);
+        AudioObjectAddPropertyListenerBlock(kAudioObjectSystemObject, &which, dispatch_get_main_queue(), check);
+    }
+}
+
+// --- Collegamento: preme «iPad 2» in Duplica schermo al posto tuo (Apple riserva a sé il comando diretto) -------------
+static NSString *Text(AXUIElementRef e) {
+    NSMutableString *all = [NSMutableString string];
+    for (NSString *k in @[@"AXIdentifier", @"AXTitle", @"AXDescription", @"AXValue"]) {
+        CFTypeRef v = NULL;
+        AXUIElementCopyAttributeValue(e, (__bridge CFStringRef)k, &v);
+        [all appendFormat:@"%@|", CFBridgingRelease(v) ?: @""];
+    }
+    return all;
+}
+static NSArray *Children(AXUIElementRef e, CFStringRef attribute) {
+    CFTypeRef v = NULL;
+    AXUIElementCopyAttributeValue(e, attribute, &v);
+    id list = CFBridgingRelease(v);
+    return [list isKindOfClass:NSArray.class] ? list : list ? @[list] : @[];
+}
+// Primo elemento premibile il cui testo contiene uno dei nomi.
+static id Find(id root, NSArray *names, int depth) {
+    NSString *text = Text((__bridge AXUIElementRef)root);
+    CFArrayRef actions = NULL;
+    AXUIElementCopyActionNames((__bridge AXUIElementRef)root, &actions);
+    if ([CFBridgingRelease(actions) containsObject:@"AXPress"])
+        for (NSString *n in names) if ([text rangeOfString:n options:NSCaseInsensitiveSearch].length) return root;
+    if (depth) for (id c in Children((__bridge AXUIElementRef)root, kAXChildrenAttribute)) {
+        id hit = Find(c, names, depth - 1);
+        if (hit) return hit;
+    }
+    return nil;
+}
+static BOOL Press(id e) { return e && !AXUIElementPerformAction((__bridge AXUIElementRef)e, kAXPressAction); }
+
+static NSArray *PartsOf(NSArray *apps, CFStringRef attribute) {
+    NSMutableArray *all = [NSMutableArray array];
+    for (NSString *name in apps) for (NSRunningApplication *a in [NSRunningApplication runningApplicationsWithBundleIdentifier:name]) {
+        id app = CFBridgingRelease(AXUIElementCreateApplication(a.processIdentifier));
+        [all addObjectsFromArray:Children((__bridge AXUIElementRef)app, attribute)];
+    }
+    return all;
+}
+// Il pannello aperto dalla barra dei menu. Solo quello: MenuBarAgent espone anche i menu delle altre app.
+static NSArray *Panel(void) { return PartsOf(@[@"com.apple.controlcenter"], kAXWindowsAttribute); }
+static id FindIn(NSArray *roots, NSArray *names, int depth) {
+    for (id root in roots) {
+        id hit = Find(root, names, depth);
+        if (hit) return hit;
+    }
+    return nil;
+}
+static Screen *gScreen; // resta acceso se l'iPad si assenta un attimo: ricollegarlo vuol dire riaprire il pannello di macOS
+
+static void ConnectDisplay(void) {
+    id opener = FindIn(PartsOf(@[@"com.apple.MenuBarAgent", @"com.apple.controlcenter"], CFSTR("AXExtrasMenuBar")), @[@"menuextra.controlcenter"], 3); // il primo da macOS 27
+    if (!Press(opener)) return;
+    BOOL module = NO, done = NO;
+    for (int i = 0; i < 60 && !done && !gScreen.running; i++) { // macOS può metterci qualche secondo a scoprire il ricevitore
+        usleep(150000);
+        done = Press(FindIn(Panel(), @[@MAC], 16));
+        if (!done && !module) module = Press(FindIn(Panel(), @[@"screen-mirroring"], 16));
+    }
+    // Esc richiude prima i dettagli e poi il pannello. Va solo al Centro di Controllo, non all'app che stai usando
+    pid_t center = [NSRunningApplication runningApplicationsWithBundleIdentifier:@"com.apple.controlcenter"].firstObject.processIdentifier;
+    for (int i = 0; i < 6 && Panel().count; i++) {
+        for (int down = 1; down >= 0; down--) {
+            CGEventRef e = CGEventCreateKeyboardEvent(NULL, 53, down);
+            CGEventPostToPid(center, e);
+            CFRelease(e);
+        }
+        usleep(400000);
+    }
+    for (int i = 0; done && i < 150 && !gScreen.running; i++) usleep(100000); // il collegamento vero e proprio
+}
+
+// --- Tocchi sull'iPad -> mouse del Mac ------------------------------------------------------
+static const char *gClose; // gesto che chiude quello in corso, se il collegamento cade a metà
+
+static void Scroll(CGPoint p, double dx, double dy, int phase, int momentum) {
+    static double rx, ry; // resto sotto il pixel, per non perdere gli scorrimenti lenti
+    rx += dx; ry += dy;
+    int x = rx, y = ry;
+    rx -= x; ry -= y;
+    CGEventRef e = CGEventCreateScrollWheelEvent2(NULL, kCGScrollEventUnitPixel, 2, y, x, 0);
+    CGEventSetLocation(e, p);
+    CGEventSetIntegerValueField(e, kCGScrollWheelEventIsContinuous, 1);
+    CGEventSetIntegerValueField(e, kCGScrollWheelEventScrollPhase, phase);
+    CGEventSetIntegerValueField(e, kCGScrollWheelEventMomentumPhase, momentum);
+    CGEventPost(kCGHIDEventTap, e);
+    CFRelease(e);
+}
+// Tre dita: Mission Control e scrivanie. Con i comandi di macOS: dalla versione 27 gli eventi da trackpad simulati sono ignorati.
+static void ThreeFingers(int way) {
+    if (way < 3) { // Control + freccia: agisce sullo schermo in cui si trova il puntatore, cioè l'iPad
+        CGEventFlags flags = kCGEventFlagMaskControl | kCGEventFlagMaskSecondaryFn | kCGEventFlagMaskNumericPad;
+        for (int down = 1; down >= 0; down--) {
+            CGEventRef e = CGEventCreateKeyboardEvent(NULL, way == 1 ? 124 : 123, down); // dita a sinistra = scrivania a destra
+            CGEventSetFlags(e, flags);
+            CGEventPost(kCGHIDEventTap, e);
+            CFRelease(e);
+        }
+        return;
+    }
+    BOOL open = NO; // Mission Control aperto = il Dock ha finestre sullo schermo
+    for (NSDictionary *w in CFBridgingRelease(CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly, kCGNullWindowID)))
+        open |= [w[(id)kCGWindowOwnerName] isEqual:@"Dock"];
+    if (open != (way == 4)) return;
+    static void (*notify)(CFStringRef, int);
+    if (!notify) notify = dlsym(RTLD_DEFAULT, "CoreDockSendNotification"); // apre e chiude, 150 ms prima che passando dall'app
+    if (notify) notify(CFSTR("com.apple.expose.awake"), 0);
+    else [NSWorkspace.sharedWorkspace openURL:[NSURL fileURLWithPath:@"/System/Applications/Mission Control.app"]];
+}
+static CGPoint Pointer(void) {
+    CGEventRef now = CGEventCreate(NULL);
+    CGPoint p = CGEventGetLocation(now);
+    CFRelease(now);
+    return p;
+}
+static void Touch(const char *gesture, CGPoint origin) {
+    static CGPoint home, last, put = {-1e6, -1e6}; // home: dove stava il puntatore, ci torna a fine gesto. put: dove l'abbiamo messo noi
+    static BOOL active;
+    static CFAbsoluteTime lastTap;
+    static int64_t clicks;
+    static int scrolling; // 1 dita sullo schermo, 2 inerzia
+    char k; double x, y, a, b;
+    if (sscanf(gesture, "%c,%lf,%lf,%lf,%lf", &k, &x, &y, &a, &b) != 5) return;
+    __block CGPoint p = CGPointMake(origin.x + round(x), origin.y + round(y));
+    void (^post)(CGEventType, CGMouseButton) = ^(CGEventType type, CGMouseButton button) {
+        CGEventRef e = CGEventCreateMouseEvent(NULL, type, p, button);
+        CGEventSetIntegerValueField(e, kCGMouseEventClickState, clicks);
+        CGEventPost(kCGHIDEventTap, e);
+        CFRelease(e);
+        put = p;
+    };
+    if (!active) {
+        if (k == 'e') return;
+        CGPoint now = Pointer();
+        if (hypot(now.x - put.x, now.y - put.y) >= 3) home = now; // altrimenti è ancora dove l'aveva lasciato un gesto
+        active = YES;
+        post(kCGEventMouseMoved, kCGMouseButtonLeft);
+    }
+    if (k == 'c' || k == 'd') {
+        CFAbsoluteTime t = CFAbsoluteTimeGetCurrent();
+        clicks = t - lastTap < 0.45 && hypot(p.x - last.x, p.y - last.y) < 25 ? clicks + 1 : 1; // doppio tocco = doppio clic
+        lastTap = t; last = p;
+    }
+    if (k == 'c' || k == 'd') { post(kCGEventLeftMouseDown, kCGMouseButtonLeft); gClose = "u,0,0,0,0"; }
+    if (k == 'm') post(kCGEventLeftMouseDragged, kCGMouseButtonLeft);
+    if (k == 'c' || k == 'u') post(kCGEventLeftMouseUp, kCGMouseButtonLeft);
+    if (k == 'r') { clicks = 1; post(kCGEventRightMouseDown, kCGMouseButtonRight); post(kCGEventRightMouseUp, kCGMouseButtonRight); }
+    if (k == 's') { Scroll(put, a, b, scrolling ? kCGScrollPhaseChanged : kCGScrollPhaseBegan, 0); scrolling = 1; gClose = "e,0,0,0,0"; }
+    if (k == 'i') {
+        if (scrolling == 1) Scroll(put, 0, 0, kCGScrollPhaseEnded, 0);
+        Scroll(put, a, b, 0, scrolling == 2 ? kCGMomentumScrollPhaseContinue : kCGMomentumScrollPhaseBegin);
+        scrolling = 2;
+    }
+    if (k == 'e') {
+        if (scrolling == 1) Scroll(put, 0, 0, kCGScrollPhaseEnded, 0);
+        if (scrolling == 2) Scroll(put, 0, 0, 0, kCGMomentumScrollPhaseEnd);
+        scrolling = 0;
+    }
+    if (k == 'p') gClose = "e,0,0,0,0"; // il puntatore è già sull'iPad quando il gesto verrà riconosciuto
+    if (k == 'w') ThreeFingers(a);
+    if (strchr("curew", k)) {
+        active = NO;
+        gClose = NULL;
+        CGPoint there = put, back = home;
+        void (^restore)(void) = ^{
+            CGPoint now = Pointer(); // se intanto hai mosso il mouse, il puntatore resta dove l'hai portato
+            if (active || hypot(now.x - there.x, now.y - there.y) >= 3) return;
+            CGEventRef e = CGEventCreateMouseEvent(NULL, kCGEventMouseMoved, back, kCGMouseButtonLeft);
+            CGEventPost(kCGHIDEventTap, e);
+            CFRelease(e);
+        };
+        // dopo tre dita macOS guarda dov'è il puntatore per decidere quale schermo cambiare: gli si lascia il tempo
+        if (k == 'w') dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 400 * NSEC_PER_MSEC), dispatch_get_main_queue(), restore);
+        else restore();
+    }
+}
+
+// --- Web Inspector di Safari via USB --------------------------------------------------------
+@interface Inspector : NSObject
+@property(readonly) unsigned width, height, drawn;
+@end
+@implementation Inspector {
+    void *_c;
+    NSString *_me, *_sender, *_app;
+    NSNumber *_page;
+    NSMutableData *_partial;
+    int _nextID;
+    dispatch_semaphore_t _reply, _ended;
+    NSDictionary *_answer;
+    BOOL _dead;
+}
+- (instancetype)initWithConnection:(void *)c {
+    self = [super init];
+    _c = c; _me = NSUUID.UUID.UUIDString; _sender = NSUUID.UUID.UUIDString; _partial = [NSMutableData data];
+    _reply = dispatch_semaphore_create(0);
+    return self;
+}
+- (BOOL)rpc:(NSString *)selector args:(NSDictionary *)args {
+    NSMutableDictionary *a = [@{@"WIRConnectionIdentifierKey" : _me} mutableCopy];
+    [a addEntriesFromDictionary:args];
+    NSData *(^bin)(id) = ^(id o) {
+        return [NSPropertyListSerialization dataWithPropertyList:o format:NSPropertyListBinaryFormat_v1_0 options:0 error:nil];
+    };
+    NSData *body = bin(@{@"WIRFinalMessageKey" : bin(@{@"__selector" : selector, @"__argument" : a})});
+    uint32_t n = htonl((uint32_t)body.length);
+    NSMutableData *out = [NSMutableData dataWithBytes:&n length:4];
+    [out appendData:body];
+    for (size_t sent = 0; sent < out.length;) {
+        int k = AMDServiceConnectionSend(_c, (const char *)out.bytes + sent, out.length - sent);
+        if (k <= 0) return NO;
+        sent += k;
+    }
+    return YES;
+}
+- (BOOL)read:(void *)buffer length:(size_t)n {
+    for (size_t got = 0; got < n;) {
+        int k = AMDServiceConnectionReceive(_c, (char *)buffer + got, n - got);
+        if (k <= 0) return NO;
+        got += k;
+    }
+    return YES;
+}
+// Prossimo messaggio completo {__selector, __argument}; nil = connessione caduta.
+- (NSDictionary *)receive {
+    for (;;) {
+        uint32_t n;
+        if (![self read:&n length:4] || (n = ntohl(n)) > 64 << 20) return nil;
+        NSMutableData *d = [NSMutableData dataWithLength:n];
+        if (![self read:d.mutableBytes length:n]) return nil;
+        NSDictionary *m = [NSPropertyListSerialization propertyListWithData:d options:0 format:NULL error:nil];
+        if (m[@"WIRPartialMessageKey"]) { [_partial appendData:m[@"WIRPartialMessageKey"]]; continue; }
+        if (!m[@"WIRFinalMessageKey"]) return nil;
+        [_partial appendData:m[@"WIRFinalMessageKey"]];
+        NSDictionary *full = [NSPropertyListSerialization propertyListWithData:_partial options:0 format:NULL error:nil];
+        _partial = [NSMutableData data];
+        return full;
+    }
+}
+// Aggancia l'icona «Mac» aperta sull'iPad. Le pagine di Safari non vengono toccate.
+- (BOOL)attach {
+    if (![self rpc:@"_rpc_reportIdentifier:" args:@{}] || ![self rpc:@"_rpc_getConnectedApplications:" args:@{}]) return NO;
+    Status(@"hand.tap.fill", NSColor.systemOrangeColor, L(@"Tocca «Mac» sull'iPad", @"Tap “Mac” on the iPad"),
+        L(@"L'icona è nella schermata Home.", @"The icon is on the Home screen."), L(@"Aggiungi l'icona…", @"Add the Icon…"), @selector(addIcon:));
+    NSDictionary *m;
+    while (!_page && (m = [self receive])) {
+        NSString *sel = m[@"__selector"];
+        NSDictionary *a = m[@"__argument"];
+        if ([sel isEqual:@"_rpc_reportConnectedApplicationList:"]) {
+            for (NSString *app in a[@"WIRApplicationDictionaryKey"])
+                [self rpc:@"_rpc_forwardGetListing:" args:@{@"WIRApplicationIdentifierKey" : app}];
+        } else if ([sel isEqual:@"_rpc_applicationConnected:"]) {
+            [self rpc:@"_rpc_forwardGetListing:" args:@{@"WIRApplicationIdentifierKey" : a[@"WIRApplicationIdentifierKey"]}];
+        } else if ([sel isEqual:@"_rpc_applicationSentListing:"]) {
+            for (NSDictionary *p in [a[@"WIRListingKey"] allValues]) {
+                if (![p[@"WIRURLKey"] hasPrefix:@"data:"] || ![p[@"WIRTitleKey"] isEqual:@"iPad 2"]) continue;
+                _page = p[@"WIRPageIdentifierKey"]; _app = a[@"WIRApplicationIdentifierKey"];
+            }
+        }
+    }
+    if (!_page || ![self rpc:@"_rpc_forwardSocketSetup:" args:[self target]]) return NO;
+    _ended = dispatch_semaphore_create(0);
+    [NSThread detachNewThreadWithBlock:^{ [self listen]; }];
+    // gli avvisi della pagina arrivano come messaggi della console; quelli vecchi si buttano, o l'iPad li conserva e li rimanda
+    return [self call:@"Console.enable" params:@{}] && [self call:@"Console.clearMessages" params:@{}];
+}
+// Legge tutto ciò che arriva: le risposte a call, e gli avvisi «c'è un gesto», che svegliano subito chi aspetta un fotogramma.
+- (void)listen {
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+    for (;;) @autoreleasepool {
+        NSDictionary *m = [self receive], *a = m[@"__argument"];
+        NSString *sel = m[@"__selector"];
+        BOOL ours = [a[@"WIRApplicationIdentifierKey"] isEqual:_app];
+        if (!m || (ours && [sel isEqual:@"_rpc_applicationDisconnected:"]) ||
+            (ours && [sel isEqual:@"_rpc_applicationSentListing:"] && !a[@"WIRListingKey"][_page.stringValue])) break; // pagina chiusa
+        if (![sel isEqual:@"_rpc_applicationSentData:"]) continue;
+        NSDictionary *r = [NSJSONSerialization JSONObjectWithData:a[@"WIRMessageDataKey"] options:0 error:nil];
+        if (r[@"id"]) { _answer = r; dispatch_semaphore_signal(_reply); }
+        else if ([r[@"method"] hasPrefix:@"Console."]) [gScreen wake];
+    }
+    _dead = YES;
+    dispatch_semaphore_signal(_reply);
+    [gScreen wake];
+    dispatch_semaphore_signal(_ended);
+}
+// Va chiamato prima di chiudere la connessione, che il lettore sta usando.
+- (void)stop {
+    if (!_ended) return;
+    shutdown(AMDServiceConnectionGetSocket(_c), SHUT_RDWR);
+    dispatch_semaphore_wait(_ended, DISPATCH_TIME_FOREVER);
+}
+- (NSDictionary *)call:(NSString *)method params:(NSDictionary *)params {
+    int mine = ++_nextID;
+    NSMutableDictionary *a = [[self target] mutableCopy];
+    a[@"WIRSocketDataKey"] = [NSJSONSerialization dataWithJSONObject:@{@"id" : @(mine), @"method" : method, @"params" : params} options:0 error:nil];
+    if (_dead || ![self rpc:@"_rpc_forwardSocketData:" args:a]) return nil;
+    do {
+        dispatch_semaphore_wait(_reply, DISPATCH_TIME_FOREVER);
+        if (_dead) return nil;
+    } while ([_answer[@"id"] intValue] != mine);
+    return _answer;
+}
+- (NSDictionary *)target {
+    return @{@"WIRApplicationIdentifierKey" : _app, @"WIRPageIdentifierKey" : _page, @"WIRSenderKey" : _sender};
+}
+// Esegue js nella pagina; ogni risposta riporta dimensione visibile, zone disegnate e gesti fatti sullo schermo.
+- (BOOL)run:(NSString *)js {
+    NSDictionary *r = [self call:@"Runtime.evaluate" params:@{@"expression" : [js stringByAppendingString:@";R()"], @"returnByValue" : @YES}];
+    id value = r[@"result"][@"result"][@"value"];
+    if (![value isKindOfClass:NSString.class] ||
+        sscanf([value UTF8String], "%ux%ux%u", &_width, &_height, &_drawn) != 3) return NO; // caduta, o pagina ricaricata
+    NSArray *parts = [value componentsSeparatedByString:@";"];
+    for (NSUInteger i = 1; i < parts.count; i++) if (gScreen.running) Touch([parts[i] UTF8String], [gScreen origin]); // non quelli fatti prima del collegamento
+    return YES;
+}
+@end
+
+static NSString *const kPage =
+    @"document.body.innerHTML='<canvas></canvas><canvas></canvas>';document.body.style.cssText='margin:0;background:#000;overflow:hidden';"
+     "var cs=document.getElementsByTagName('canvas');for(var k=0;k<2;k++)cs[k].style.cssText='position:absolute;left:0;top:0;-webkit-transform:translateZ(0);z-index:'+(1-k);"
+     "window.C=cs[0].getContext('2d');window.Y=cs[1].getContext('2d');"
+     "window.size=function(){cs[0].width=cs[1].width=innerWidth;cs[0].height=cs[1].height=innerHeight};"
+     // E = gesti da consegnare al Mac [tipo,x,y,a,b]: c clic, r destro, d/m/u trascina, s scorri di a,b, i inerzia, e fine
+     // scorrimento, p terzo dito appoggiato, w tre dita (a: 1 sinistra, 2 destra, 3 su, 4 giù), una volta per gesto.
+     // Il primo gesto in coda sveglia il Mac con un messaggio della console: nessuno deve chiedere di continuo.
+     "window.E=[];var t=null,roll=0;"
+     "function add(k,x,y,a,b){if(!E.length)console.log('gesto');var l=E[E.length-1];a=a||0;b=b||0;if(l&&l[0]==k){if(k=='m')E.pop();if(k=='s'||k=='i'){E.pop();a+=l[3];b+=l[4]}}E.push([k,x,y,a,b])}"
+     "function mid(e){var x=0,y=0,n=e.touches.length;for(var k=0;k<n;k++){x+=e.touches[k].pageX/n;y+=e.touches[k].pageY/n}return{x:x,y:y}}"
+     "function stop(){if(roll){clearInterval(roll);roll=0;add('e',0,0)}}"
+     "function speed(){var l=t.v[t.v.length-1],f=t.v[0],q=l.t-f.t;return q>0&&Date.now()-l.t<60?{x:(l.x-f.x)/q,y:(l.y-f.y)/q}:{x:0,y:0}}"
+     "document.ontouchstart=function(e){e.preventDefault();stop();var p=mid(e),n=e.touches.length;"
+     "if(n==1){t={x:p.x,y:p.y,v:[],s:Date.now(),h:setTimeout(function(){if(t&&!t.g){add('r',t.x,t.y);t=null}},600)};return}"
+     // spesso due o tre dita arrivano nello stesso istante: allora non c'è nessun gesto a un dito da chiudere
+     "if(t){clearTimeout(t.h);if(t.g=='m')add('u',t.x,t.y);if((t.g=='s'&&t.on)||(t.g=='w'&&!t.on))add('e',0,0)}"
+     "t={x:p.x,y:p.y,X:p.x,Y:p.y,v:[],s:Date.now(),g:n==2?'s':n==3?'w':'-'};if(n==3)add('p',p.x,p.y)};"
+     "function swipe(min){var a=t.x-t.X,b=t.y-t.Y;if(a*a+b*b<min*min)return;t.on=1;add('w',t.X,t.Y,Math.abs(a)>Math.abs(b)?(a<0?1:2):(b<0?3:4))}"
+     "document.ontouchmove=function(e){e.preventDefault();if(!t)return;var p=mid(e),a=p.x-t.x,b=p.y-t.y;"
+     "t.v.push({t:Date.now(),x:p.x,y:p.y});while(t.v.length>2&&t.v[t.v.length-1].t-t.v[0].t>100)t.v.shift();"
+     "if(!t.g){if(a*a+b*b<100||Date.now()-t.s<60)return;clearTimeout(t.h);t.g='m';add('d',t.x,t.y)}"
+     "if(t.g=='m')add('m',p.x,p.y);"
+     "if(t.g=='s'){if(!t.on&&(a*a+b*b<16||Date.now()-t.s<40))return;t.on=1;add('s',p.x,p.y,a,b)}"
+     "t.x=p.x;t.y=p.y;if(t.g=='w'&&!t.on)swipe(35)};"
+     "document.ontouchend=document.ontouchcancel=function(e){if(!t)return;clearTimeout(t.h);var g=t.g,x=t.x,y=t.y,v=t.v.length?speed():{x:0,y:0};"
+     "if(!g)add('c',x,y);if(g=='m')add('u',x,y);"
+     "if(g=='w'){if(!t.on)swipe(12);if(!t.on)add('e',0,0)}" // un colpetto corto, o un dito alzato prima degli altri
+     "if(g=='s'&&t.on){if(Math.abs(v.x)+Math.abs(v.y)<.15)add('e',0,0);else roll=setInterval(function(){add('i',x,y,v.x*16,v.y*16);v.x*=.955;v.y*=.955;"
+     "if(Math.abs(v.x)+Math.abs(v.y)<.03)stop()},16)}t=null};"
+     "window.R=function(){return innerWidth+'x'+innerHeight+'x'+D+E.splice(0).map(function(e){return';'+e[0]+','+e.slice(1).map(function(n){return n.toFixed(3)})}).join('')};"
+     // U(spostamento, x, y, jpeg, ...): un aggiornamento. Si disegna tutto insieme quando le sue immagini sono pronte, in
+     // ordine (Q). D = aggiornamenti disegnati. L'iPad ha 512 MB: le immagini si riusano (P) e passano da Blob revocati,
+     // perché con gli URL data: la memoria finisce in due minuti. Uno spostamento si compone sul canvas nascosto Y, che poi
+     // passa davanti: farlo sul canvas visibile dimezza la velocità.
+     "window.D=0;window.Q=[];window.P=[];"
+     "function go(){while(Q.length&&!Q[0].n){var u=Q.shift(),m=u.m,c=C.canvas;"
+     "if(m[4]){var h=m[3]-Math.abs(m[4]),to=m[1]+Math.max(0,-m[4]),fr=m[1]+Math.max(0,m[4]);"
+     "if(m[2]<c.width||m[3]<c.height)Y.drawImage(c,0,0);Y.drawImage(c,m[0],fr,m[2],h,m[0],to,m[2],h);"
+     "Y.canvas.style.zIndex=1;c.style.zIndex=0;var f=C;C=Y;Y=f}"
+     "u.i.forEach(function(i){if(i.naturalWidth)C.drawImage(i,i.x0,i.y0);URL.revokeObjectURL(i.src);P.push(i)});D++}}"
+     "window.U=function(m){var u={m:m,i:[],n:(arguments.length-1)/3};Q.push(u);for(var k=1;k<arguments.length;k+=3){"
+     "var i=P.pop()||new Image,b=atob(arguments[k+2]),n=b.length,a=new Uint8Array(n);while(n--)a[n]=b.charCodeAt(n);"
+     "i.x0=arguments[k];i.y0=arguments[k+1];u.i.push(i);i.onload=i.onerror=function(){u.n--;go()};"
+     "i.src=URL.createObjectURL(new Blob([a],{type:'image/jpeg'}))}go()}";
+
+static NSString *const kBlank = @"C.fillRect(0,0,9999,9999)";
+
+static AMDevice volatile gDevice;
+static void *StartService(AMDevice d, CFStringRef name) {
+    void *c = NULL;
+    if (AMDeviceStartSession(d)) return NULL;
+    int e = AMDeviceSecureStartService(d, name, NULL, &c);
+    AMDeviceStopSession(d);
+    return e ? NULL : c;
+}
+// Una richiesta sola a un servizio dell'iPad. NO se il servizio non parte.
+static BOOL Ask(AMDevice d, CFStringRef service, NSDictionary *request) {
+    void *c = StartService(d, service);
+    if (!c) return NO;
+    NSData *p = [NSPropertyListSerialization dataWithPropertyList:request format:NSPropertyListXMLFormat_v1_0 options:0 error:nil];
+    uint32_t n = htonl((uint32_t)p.length);
+    AMDServiceConnectionSend(c, &n, 4);
+    AMDServiceConnectionSend(c, p.bytes, p.length);
+    AMDServiceConnectionReceive(c, &n, 4); // attende la conferma prima di chiudere
+    AMDServiceConnectionInvalidate(c);
+    return YES;
+}
+
+static CFAbsoluteTime gSeen;  // ultima volta che l'iPad ha risposto
+
+static BOOL Locked(void) {
+    NSDictionary *session = CFBridgingRelease(CGSessionCopyCurrentDictionary());
+    return CGDisplayIsAsleep(CGMainDisplayID()) || [session[@"CGSSessionScreenIsLocked"] boolValue];
+}
+static void Mirror(AMDevice device, Inspector *web) {
+    if (![web attach]) {
+        Status(@"gearshape.fill", NSColor.systemOrangeColor, L(@"Attiva Ispettore web", @"Turn on Web Inspector"),
+            L(@"Sull'iPad: Impostazioni › Safari › Avanzate.", @"On the iPad: Settings › Safari › Advanced."), nil, NULL);
+        return;
+    }
+    if (![web run:kPage]) return;
+    sleep(1); // Safari assesta la dimensione visibile dopo aver letto il viewport
+    if (![web run:@"size()"] || !web.width) return;
+    unsigned w = web.width, h = web.height;
+    if (gScreen && ![gScreen fits:w height:h]) { [gScreen close]; gScreen = nil; }
+    if (!gScreen) {
+        gScreen = [[Screen alloc] initWithWidth:w height:h];
+        if (!gScreen) {
+            Status(@"exclamationmark.triangle.fill", NSColor.systemRedColor, L(@"Lo schermo non parte", @"The display won't start"),
+                L(@"Chiudi e riapri l'app.", @"Quit and reopen the app."), nil, NULL);
+            return;
+        }
+        sleep(1); // il tempo di comparire nell'elenco di macOS
+    }
+    [gScreen redrawAll];
+    unsigned sent = 0, updates = 0; size_t bytes = 0;
+    int tries = 3; // tentativi di collegamento; 0 se l'hai scollegato tu, per non insistere
+    BOOL up = YES, was = NO;
+    CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent(), ipad = 0;
+    // esce se il cavo si stacca, la pagina si chiude o l'iPad viene ruotato: il chiamante riprova da capo
+    while (up && !gQuit && web.width == w && web.height == h) @autoreleasepool {
+        gSeen = CFAbsoluteTimeGetCurrent();
+        if (!gScreen.running) {
+            if (was) { was = NO; up = [web run:kBlank]; tries = 0; } // niente immagine congelata
+            if (Locked()) {
+                Status(@"moon.fill", NSColor.secondaryLabelColor, L(@"In pausa", @"Paused"),
+                    L(@"Riprende da solo quando sblocchi il Mac.", @"It resumes when you unlock the Mac."), nil, NULL);
+                tries = 3;
+            }
+            else if (!AXIsProcessTrusted()) Status(@"lock.fill", NSColor.systemOrangeColor, L(@"Manca un permesso", @"One permission needed"),
+                    L(@"In Accessibilità attiva «iPad 2»: serve al tocco e per collegarsi da solo.", @"Turn on “iPad 2” in Accessibility. It lets touch work and connects the display for you."), L(@"Apri Impostazioni", @"Open Settings"), @selector(openSettings:));
+            else if (tries > 0) {
+                tries--;
+                Status(@"arrow.triangle.2.circlepath", NSColor.secondaryLabelColor, L(@"Collego lo schermo…", @"Connecting the display…"),
+                    L(@"Centro di Controllo si apre per un attimo.", @"Control Center opens for a moment."), nil, NULL);
+                ConnectDisplay();
+            } else Status(@"rectangle.on.rectangle", NSColor.systemOrangeColor, L(@"Scegli «iPad 2»", @"Choose “iPad 2”"),
+                    L(@"In Centro di Controllo › Duplica schermo.", @"In Control Center › Screen Mirroring."), nil, NULL);
+            up = up && [web run:@""];
+            usleep(300000);
+            continue;
+        }
+        if (!was) {
+            was = YES;
+            Status(@"checkmark.circle.fill", NSColor.systemGreenColor, L(@"Collegato", @"Connected"),
+                L(@"Chiudi questa finestra per scollegare l'iPad.", @"Close this window to disconnect the iPad."), nil, NULL);
+        }
+        NSString *js = [gScreen nextUpdate];
+        CFAbsoluteTime t1 = CFAbsoluteTimeGetCurrent();
+        up = [web run:js ?: @""];
+        if (js) { sent++; updates++; bytes += js.length * 3 / 4; }
+        while (up && (int)(sent - web.drawn) > 1 && web.width == w) up = [web run:@""]; // aspetta l'iPad: meglio saltare che accumulare ritardo
+        CFAbsoluteTime t = CFAbsoluteTimeGetCurrent();
+        if (js) ipad += t - t1;
+        if (getenv("IPAD2_LOG") && t - t0 > 2) {
+            fprintf(stderr, "%.1f aggiornamenti/s, %zu KB l'uno, invio+disegno %.0f ms\n", updates / (t - t0),
+                    bytes / MAX(updates, 1) / 1024, ipad / MAX(updates, 1) * 1000);
+            updates = 0; ipad = 0; bytes = 0; t0 = t;
+        }
+    }
+    if (gClose) Touch(gClose, [gScreen origin]); // mai lasciare il mouse premuto
+    if (up) [web run:[NSString stringWithFormat:@"document.body.innerHTML='<p style=\"color:#888;font:24px sans-serif;text-align:center;padding-top:35%%\">%@</p>'",
+        L(@"Apri «iPad 2» sul Mac", @"Open “iPad 2” on the Mac")]];
+    if (up && gQuit) Ask(device, CFSTR("com.apple.mobile.diagnostics_relay"), @{@"Request" : @"Sleep"}); // schermo spento, come il tasto in alto
+}
+
+// Mai toccare altri iPhone o iPad collegati. Appena rilevato può essere occupato: si riprova per un po'.
+static void Consider(AMDevice d, int tries) {
+    if (AMDeviceConnect(d)) {
+        if (tries) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{ Consider(d, tries - 1); });
+        return;
+    }
+    NSString *type = CFBridgingRelease(AMDeviceCopyValue(d, NULL, CFSTR("ProductType")));
+    AMDeviceDisconnect(d);
+    if ([type hasPrefix:@"iPad2,"]) gDevice = d;
+}
+static void DeviceChanged(struct AMNote *n, void *ctx) {
+    if (n->msg == 1) Consider(CFRetain(n->device), 20);
+    else if (n->msg == 2 && n->device == gDevice) gDevice = NULL;
+}
+
+static void Loop(void) {
+    for (int i = 0; i < 20 && !gDevice && !gQuit; i++) usleep(100000); // se è già attaccato si trova subito: niente avviso inutile
+    for (; !gQuit; sleep(1)) @autoreleasepool {
+        if (gScreen && CFAbsoluteTimeGetCurrent() - gSeen > 10) { [gScreen close]; gScreen = nil; } // le finestre tornano sul Mac
+        AMDevice d = gDevice;
+        if (!d) {
+            Status(@"cable.connector", NSColor.systemOrangeColor, L(@"Collega l'iPad", @"Connect the iPad"),
+                L(@"Attacca il cavo, poi premi il tasto Home.", @"Plug in the cable, then press Home."), nil, NULL);
+            continue;
+        }
+        if (AMDeviceConnect(d)) continue;
+        if ((!AMDeviceIsPaired(d) || AMDeviceValidatePairing(d)) && AMDevicePair(d)) {
+            Status(@"hand.tap.fill", NSColor.systemOrangeColor, L(@"Autorizza questo Mac", @"Trust this Mac"),
+                L(@"Sull'iPad tocca «Autorizza».", @"On the iPad, tap Trust."), nil, NULL);
+        } else {
+            void *c = StartService(d, CFSTR("com.apple.webinspector"));
+            if (c) {
+                Inspector *web = [[Inspector alloc] initWithConnection:c];
+                Mirror(d, web);
+                [web stop];
+                AMDServiceConnectionInvalidate(c);
+            }
+        }
+        AMDeviceDisconnect(d);
+    }
+    [gScreen close];
+    dispatch_async(dispatch_get_main_queue(), ^{ [NSApp replyToApplicationShouldTerminate:YES]; });
+}
+
+@interface App : NSObject <NSApplicationDelegate>
+@end
+@implementation App
+- (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)app { return YES; }
+- (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)app {
+    gQuit = YES;
+    [gScreen wake];
+    // se l'iPad non risponde (icona chiusa, cavo staccato) si esce comunque
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 4 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ _exit(0); });
+    return NSTerminateLater;
+}
+// Sull'iPad si apre il profilo con la sola icona «Mac», da confermare lì.
+- (void)addIcon:(id)sender {
+    AMDevice d = gDevice;
+    NSData *profile = [NSData dataWithContentsOfURL:[NSBundle.mainBundle URLForResource:@"Mac" withExtension:@"mobileconfig"]];
+    if (!d || !profile) return;
+    gHint.stringValue = L(@"Sull'iPad tocca «Installa», poi l'icona «Mac».", @"On the iPad tap Install, then the “Mac” icon.");
+    dispatch_async(dispatch_get_global_queue(0, 0), ^{
+        if (Ask(d, CFSTR("com.apple.mobile.MCInstall"), @{@"RequestType" : @"InstallProfile", @"Payload" : profile})) return;
+        dispatch_async(dispatch_get_main_queue(), ^{ gHint.stringValue = L(@"L'iPad non risponde: sbloccalo e riprova.", @"The iPad isn't answering: unlock it and try again."); });
+    });
+}
+- (void)openSettings:(id)sender {
+    [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:@"x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"]];
+}
+@end
+
+// Applicando gli aggiornamenti al fotogramma vecchio si deve ottenere esattamente quello nuovo.
+static BOOL CheckCompare(void) {
+    enum { W = 400, H = 311 };
+    static uint32_t a[H][W], b[H][W];
+    int scrolls = 0;
+    srandom(1);
+    for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) a[y][x] = y % 14 < 4 ? 0xffffff : (uint32_t)(random() % 5) * 0x202020; // righe di «testo»
+    for (int n = 0; n < 500; n++) {
+        memcpy(b, a, sizeof a);
+        if (n % 2) { // scorre una finestra, in su o in giù
+            int x0 = random() % 100, x1 = 300 + random() % 100, y0 = random() % 60, y1 = 250 + random() % 61, dy = random() % 121 - 60;
+            for (int y = y0; y < y1; y++) for (int x = x0; x < x1; x++)
+                b[y][x] = y + dy >= y0 && y + dy < y1 ? a[y + dy][x] : (uint32_t)(random() % 5) * 0x202020;
+        }
+        for (int k = random() % 4; k > 0; k--) { // cursore, orologio, barra di scorrimento
+            int x0 = random() % (W - 20), y0 = random() % (H - 20);
+            for (int y = y0; y < y0 + 20; y++) for (int x = x0; x < x0 + 9; x++) b[y][x] = (uint32_t)random();
+        }
+        if (n % 3 == 0) for (int k = 0; k < 3000; k++) ((uint8_t *)b)[random() % (W * H * 4)] ^= 1; // rumore di compressione
+        Delta d = Compare((Pixels){(uint8_t *)a, W * 4}, (Pixels){(uint8_t *)b, W * 4}, W, H, (Box){0, 0, W, H}, MOVING);
+        scrolls += d.dy != 0;
+        Apply((uint8_t *)a, W * 4, (Pixels){(uint8_t *)b, W * 4}, d);
+        int worst = 0;
+        for (int i = 0; i < W * H * 4; i++) worst = MAX(worst, abs(((uint8_t *)a)[i] - ((uint8_t *)b)[i]));
+        if (worst > MOVING || d.count > ZONES) { printf("confronto: caso %d errato (dy %d, zone %d, errore %d)\n", n, d.dy, d.count, worst); return NO; }
+    }
+    printf("confronto: 500 casi esatti, %d scorrimenti riconosciuti su 250\n", scrolls);
+    return scrolls > 200;
+}
+
+// ./ipad2 --check: confronto esatto e ricevitore che si accende, senza iPad
+static int Check(void) {
+    if (!CheckCompare()) return 1;
+    Screen *s = [[Screen alloc] initWithWidth:1024 height:748];
+    printf("ricevitore AirPlay: %s\n", s ? "OK" : "FALLITO");
+    [s close];
+    return !s;
+}
+
+int main(int argc, const char *argv[]) {
+    @autoreleasepool {
+        [NSApplication sharedApplication];
+        if (argc > 1 && !strcmp(argv[1], "--check")) {
+            dispatch_async(dispatch_get_global_queue(0, 0), ^{ exit(Check()); });
+            [NSApp run];
+        }
+        if (!LoadMobileDevice()) { fprintf(stderr, "MobileDevice.framework non disponibile\n"); return 1; }
+        NSApp.activationPolicy = NSApplicationActivationPolicyRegular;
+        App *app = [App new];
+        NSApp.delegate = app;
+        gItalian = [NSBundle.mainBundle.preferredLocalizations.firstObject hasPrefix:@"it"];
+        NSMenu *(^menu)(NSString *) = ^(NSString *title) {
+            NSMenuItem *item = [NSMenuItem new];
+            item.submenu = [[NSMenu alloc] initWithTitle:title];
+            [NSApp.mainMenu addItem:item];
+            return item.submenu;
+        };
+        NSApp.mainMenu = [NSMenu new];
+        NSMenu *own = menu(@NAME), *windows = menu(L(@"Finestra", @"Window"));
+        [own addItemWithTitle:L(@"Informazioni su iPad 2", @"About iPad 2") action:@selector(orderFrontStandardAboutPanel:) keyEquivalent:@""];
+        [own addItem:NSMenuItem.separatorItem];
+        [own addItemWithTitle:L(@"Nascondi iPad 2", @"Hide iPad 2") action:@selector(hide:) keyEquivalent:@"h"];
+        [own addItemWithTitle:L(@"Esci da iPad 2", @"Quit iPad 2") action:@selector(terminate:) keyEquivalent:@"q"];
+        [windows addItemWithTitle:L(@"Riduci a icona", @"Minimize") action:@selector(performMiniaturize:) keyEquivalent:@"m"];
+        [windows addItemWithTitle:L(@"Chiudi e scollega", @"Close and Disconnect") action:@selector(performClose:) keyEquivalent:@"w"];
+        NSWindow *window = StatusWindow();
+        Status(@"ellipsis", NSColor.secondaryLabelColor, L(@"Avvio…", @"Starting…"), L(@"Cerco l'iPad.", @"Looking for the iPad."), nil, NULL);
+        [window center];
+        [window makeKeyAndOrderFront:nil];
+        [NSApp activate];
+        // senza questo macOS rallenta l'app quando la finestra è coperta
+        id activity = [NSProcessInfo.processInfo beginActivityWithOptions:NSActivityUserInitiatedAllowingIdleSystemSleep reason:@"schermo iPad"];
+        KeepAudio();
+        AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)@{(__bridge id)kAXTrustedCheckOptionPrompt : @YES}); // la richiesta compare solo se manca il permesso
+        void *subscription;
+        AMDeviceNotificationSubscribe(DeviceChanged, 0, 0, NULL, &subscription);
+        [NSThread detachNewThreadWithBlock:^{ Loop(); }];
+        [NSApp run];
+        (void)activity;
+    }
+}
