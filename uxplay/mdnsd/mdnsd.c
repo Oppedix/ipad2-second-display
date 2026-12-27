@@ -1035,8 +1035,11 @@ int mdnsd_start(mdnsd_t *mdnsd)
     int error4 = 0;
     int error6 = 0;
 
-    mdnsd->ipv4_addr = mdns_get_default_ipv4();
-    mdns_get_default_ipv6(mdnsd->ipv6_addr, &mdnsd->ipv6_scope_id);
+    /* iPad 2: solo interfaccia interna. Nessuno in rete vede il ricevitore, funziona senza Wi-Fi e non serve
+       il permesso Rete locale, che macOS non applica al loopback */
+    mdnsd->ipv4_addr = htonl(INADDR_LOOPBACK);
+    memset(mdnsd->ipv6_addr, 0, sizeof(mdnsd->ipv6_addr));
+    mdnsd->ipv6_scope_id = 0;
 
     mdnsd->sock_fd4 = mdns_open_socket4(mdnsd->ipv4_addr);
     if (mdnsd->sock_fd4 < 0) {

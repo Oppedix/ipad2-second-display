@@ -154,7 +154,7 @@ netutils_init_socket(unsigned short *port, int use_ipv6, int use_udp)
 
         /* Initialize sockaddr for bind */
         sin6ptr->sin6_family = family;
-        sin6ptr->sin6_addr = in6addr_any;
+        sin6ptr->sin6_addr = in6addr_loopback; /* iPad 2: solo questo Mac */
         sin6ptr->sin6_port = htons(*port);
 
 #ifndef _WIN32
@@ -180,7 +180,7 @@ netutils_init_socket(unsigned short *port, int use_ipv6, int use_udp)
 
         /* Initialize sockaddr for bind */
         sinptr->sin_family = family;
-        sinptr->sin_addr.s_addr = INADDR_ANY;
+        sinptr->sin_addr.s_addr = htonl(INADDR_LOOPBACK); /* iPad 2: solo questo Mac */
         sinptr->sin_port = htons(*port);
 
         socklen = sizeof(*sinptr);

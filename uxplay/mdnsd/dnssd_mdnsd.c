@@ -68,7 +68,7 @@ static void dnssd_make_host_name(char *dst, size_t dst_len)
     }
     host[sizeof(host) - 1] = '\0';
     dnssd_sanitize_label(host);
-    snprintf(dst, dst_len, "%s.local", host);
+    snprintf(dst, dst_len, "ipad2-schermo.local"); /* nome distinto: macOS nasconde i ricevitori con il proprio */
 }
 
 static int dnssd_prepare_names(dnssd_private_t *dnssd, dnssd_t *dnssd_public)
