@@ -68,12 +68,6 @@ To remove everything, delete the app from the Mac, then on the iPad delete the p
 
 ## How it works
 
-```
-macOS ──AirPlay──▶ iPad 2.app ──JPEG tiles over USB──▶ Safari page on the iPad
-  ▲                    │
-  └── mouse, keys ─────┘◀──────────── touches ─────────────┘
-```
-
 The app runs an AirPlay receiver that only this Mac can reach, so macOS treats it as an extended display. It decodes the video, works out what changed or scrolled, and sends just those parts to the iPad. They travel through Safari's Web Inspector, which iOS already offers over USB. Touches come back the same way.
 
 Expect about 35–40 updates per second when scrolling and about 30 with full-screen video. No sound is sent to the iPad.
