@@ -11,6 +11,7 @@
 // Una volta sola, sul Mac: Accessibilità, per il tocco e per collegare lo schermo da soli.
 // Build: make install     Prova: make check
 #import <AppKit/AppKit.h>
+#import <AudioToolbox/AudioToolbox.h>
 #import <CommonCrypto/CommonCrypto.h>
 #import <CoreAudio/CoreAudio.h>
 #import <ImageIO/ImageIO.h>
@@ -66,12 +67,18 @@ static NSButton *gButton;
 static NSSegmentedControl *gChoice;
 static volatile BOOL gQuit;
 static volatile BOOL gWifi, gAuto; // si disegna via Wi-Fi; si passa da soli al Wi-Fi quando il cavo si stacca
+static volatile BOOL gSound, gSpeaker; // via Wi-Fi il suono è scelto sull'iPad; in questo momento esce da lì
 
 static void UseWifi(BOOL yes) {
     gWifi = yes;
     dispatch_async(dispatch_get_main_queue(), ^{ gChoice.selectedSegment = gWifi; });
 }
 
+static double Now(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_REALTIME, &t);
+    return t.tv_sec + t.tv_nsec / 1e9;
+}
 static NSImage *Symbol(NSString *name, double size, NSFontWeight weight) {
     return [[NSImage imageWithSystemSymbolName:name accessibilityDescription:nil]
         imageWithSymbolConfiguration:[NSImageSymbolConfiguration configurationWithPointSize:size weight:weight]];
@@ -125,13 +132,20 @@ static NSWindow *StatusWindow(void) {
     NSButton *automatic = [NSButton checkboxWithTitle:L(@"Passa al Wi-Fi quando stacco il cavo", @"Switch to Wi-Fi when unplugged") target:NSApp.delegate action:@selector(chooseAuto:)];
     automatic.state = gAuto;
 
-    NSStackView *all = [NSStackView stackViewWithViews:@[link, gTitle, gHint, gButton, gChoice, automatic]];
+    NSTextField *where = [NSTextField labelWithString:L(@"Suono via Wi-Fi:", @"Sound on Wi-Fi:")];
+    NSSegmentedControl *speaker = [NSSegmentedControl segmentedControlWithLabels:@[@"Mac", @"iPad"]
+        trackingMode:NSSegmentSwitchTrackingSelectOne target:NSApp.delegate action:@selector(chooseSound:)];
+    speaker.selectedSegment = gSound;
+    speaker.accessibilityLabel = where.stringValue;
+
+    NSStackView *all = [NSStackView stackViewWithViews:@[link, gTitle, gHint, gButton, gChoice, automatic, [NSStackView stackViewWithViews:@[where, speaker]]]];
     all.orientation = NSUserInterfaceLayoutOrientationVertical;
     all.spacing = 5;
     [all setCustomSpacing:18 afterView:link];
     [all setCustomSpacing:16 afterView:gHint];
     [all setCustomSpacing:20 afterView:gButton];
-    [all setCustomSpacing:10 afterView:gChoice];
+    [all setCustomSpacing:12 afterView:gChoice];
+    [all setCustomSpacing:8 afterView:automatic];
     all.edgeInsets = NSEdgeInsetsMake(44, 24, 28, 24);
     [all.widthAnchor constraintEqualToConstant:340].active = YES;
 
@@ -266,8 +280,27 @@ static void Apply(uint8_t *model, size_t stride, Pixels cur, Delta d) {
 }
 
 // --- Schermo AirPlay ------------------------------------------------------------------------
+// --- Collegamento con la pagina dell'iPad: cavo (Inspector) o Wi-Fi (Wireless) ---------------
+@interface Link : NSObject {
+@protected
+    unsigned _width, _height, _drawn;
+    double _lead;
+    NSMutableData *_blobs;
+}
+@property(readonly) unsigned width, height, drawn;
+@property(readonly) double lead; // secondi perché un'immagine arrivi e sia disegnata, in media
+@property(readonly) NSMutableData *blobs; // immagini da spedire accanto al JavaScript; nil se viaggia solo testo
+@end
+@interface Wireless : Link
+@property(readonly) BOOL ready;    // l'iPad è collegato e ha dimostrato di avere le chiavi
+@property(readonly) BOOL sounding; // l'iPad può suonare: iOS lo permette solo dopo un tocco
+- (void)play:(const int16_t *)pcm frames:(unsigned)n at:(double)at;
+@end
+static Wireless *gNet; // c'è solo se il Wi-Fi è scelto o può servire
+
 @interface Screen : NSObject
 @property(readonly) BOOL running; // macOS sta usando questo schermo
+- (void)touched;
 @end
 @implementation Screen {
     raop_t *_raop;
@@ -276,7 +309,12 @@ static void Apply(uint8_t *model, size_t stride, Pixels cur, Delta d) {
     VTDecompressionSessionRef _decoder;
     dispatch_semaphore_t _ready;
     CGColorSpaceRef _srgb;
-    CVPixelBufferRef _latest, _shown; // da consegnare; ultimo consegnato, tenuto per il ritocco
+    AudioConverterRef _audio;
+    double _at; // istante del fotogramma in arrivo, sull'orologio di macOS che data anche il suono
+    struct { CVPixelBufferRef image; double at; } _line[64]; // da consegnare, il più vecchio per primo. Di solito conta solo l'ultimo
+    int _count;
+    double _voice, _touch; // ultimo suono udibile, ultimo tocco
+    CVPixelBufferRef _shown; // ultimo consegnato, tenuto per il ritocco
     uint8_t *_model; // ciò che mostra l'iPad. Si confronta con questo e non col fotogramma prima, o le tolleranze si sommerebbero
     int _w, _h;
     BOOL _whole;     // il prossimo invio è lo schermo intero
@@ -284,7 +322,6 @@ static void Apply(uint8_t *model, size_t stride, Pixels cur, Delta d) {
     CFAbsoluteTime _lastBig, _lastFrame;
 }
 static void Nothing(void *c) {}
-static void NoAudio(void *c, raop_ntp_t *n, audio_decode_struct *d) {}
 static double NoVolume(void *c) { return -144; }
 static void NoReset(void *c, int reason) {}
 static void NoVideoReset(void *c, reset_type_t type) {}
@@ -297,11 +334,47 @@ static void Running(void *c, bool on) {
     s->_running = on;
     s->_whole = YES;
 }
-static void Video(void *c, raop_ntp_t *n, video_decode_struct *v) { [(__bridge Screen *)c decode:v->data length:v->data_len]; }
+static void Video(void *c, raop_ntp_t *n, video_decode_struct *v) {
+    Screen *s = (__bridge Screen *)c;
+    s->_at = v->ntp_time_local / 1e9;
+    [s decode:v->data length:v->data_len];
+}
+#define SOUND 480 // campioni per pacchetto AAC-ELD, a 44100 Hz stereo
+static OSStatus Packet(AudioConverterRef k, UInt32 *n, AudioBufferList *to, AudioStreamPacketDescription **about, void *from) {
+    static AudioStreamPacketDescription d;
+    audio_decode_struct *a = *(audio_decode_struct **)from;
+    if (!a) { *n = 0; return 1; }
+    *(audio_decode_struct **)from = NULL; // un pacchetto per chiamata
+    d = (AudioStreamPacketDescription){0, 0, a->data_len};
+    to->mBuffers[0].mData = a->data;
+    to->mBuffers[0].mDataByteSize = a->data_len;
+    if (about) *about = &d;
+    *n = 1;
+    return 0;
+}
+static void Audio(void *c, raop_ntp_t *n, audio_decode_struct *a) {
+    Screen *s = (__bridge Screen *)c;
+    if (a->ct != 8) return; // con lo schermo macOS manda sempre AAC-ELD
+    if (!s->_audio) {
+        AudioStreamBasicDescription from = {44100, kAudioFormatMPEG4AAC_ELD, 0, 0, SOUND, 0, 2, 0, 0},
+            to = {44100, kAudioFormatLinearPCM, kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked, 4, 1, 4, 2, 16, 0};
+        if (AudioConverterNew(&from, &to, &s->_audio)) return;
+    }
+    int16_t pcm[SOUND * 2];
+    AudioBufferList out = {1, {{2, sizeof pcm, pcm}}};
+    UInt32 frames = SOUND;
+    double at = a->ntp_time_local / 1e9;
+    AudioConverterFillComplexBuffer(s->_audio, Packet, &a, &frames, &out, NULL);
+    if (frames) [s heard:pcm frames:frames at:at];
+}
 static void Decoded(void *c, void *frame, OSStatus status, VTDecodeInfoFlags flags, CVImageBufferRef image, CMTime pts, CMTime duration) {
     Screen *s = (__bridge Screen *)c;
     if (status || !image) return;
-    @synchronized(s) { CVPixelBufferRelease(s->_latest); s->_latest = CVPixelBufferRetain(image); }
+    @synchronized(s) {
+        if (s->_count == 64) [s take:INFINITY];
+        s->_line[s->_count].image = CVPixelBufferRetain(image);
+        s->_line[s->_count++].at = s->_at;
+    }
     dispatch_semaphore_signal(s->_ready);
 }
 
@@ -323,7 +396,7 @@ static void Decoded(void *c, void *frame, OSStatus status, VTDecodeInfoFlags fla
     for (int i = 0; i < sizeof off / sizeof *off; i++) dnssd_set_airplay_features(_dns, off[i], 0);
     raop_callbacks_t cb = {
         .cls = (__bridge void *)self, .video_process = Video, .mirror_video_running = Running, .video_set_codec_and_size = OnlyH264,
-        .audio_process = NoAudio, .audio_set_client_volume = NoVolume, .audio_flush = Nothing, .audio_stop_coverart_rendering = Nothing,
+        .audio_process = Audio, .audio_set_client_volume = NoVolume, .audio_flush = Nothing, .audio_stop_coverart_rendering = Nothing,
         .conn_init = Nothing, .conn_destroy = Nothing, .conn_feedback = Nothing, .conn_reset = NoReset,
         .video_reset = NoVideoReset, .video_flush = Nothing, .video_pause = Nothing, .video_resume = Nothing,
     };
@@ -376,6 +449,25 @@ static void Decoded(void *c, void *frame, OSStatus status, VTDecodeInfoFlags fla
     if (sample) CFRelease(sample);
     if (block) CFRelease(block);
 }
+// Suono e immagini portano la stessa ora di macOS: basta mostrarli tutti alla loro ora più LATER per averli insieme.
+// Le immagini però aspettano solo se si sente qualcosa e non stai toccando l'iPad, altrimenti il tocco sembrerebbe lento.
+#define LATER 0.3 // copre le pause normali del Wi-Fi
+- (void)heard:(const int16_t *)pcm frames:(unsigned)n at:(double)at {
+    if (!gSpeaker) return;
+    for (unsigned i = 0; i < n * 2; i++) if (abs(pcm[i]) > 30) { _voice = Now(); break; }
+    [gNet play:pcm frames:n at:at + LATER];
+}
+- (void)touched { _touch = Now(); }
+// Il fotogramma più recente fra quelli in fila la cui ora è passata; i più vecchi si saltano. Va rilasciato.
+- (CVPixelBufferRef)take:(double)until {
+    CVPixelBufferRef image = NULL;
+    int n = 0;
+    @synchronized(self) {
+        for (; n < _count && _line[n].at <= until; n++) { CVPixelBufferRelease(image); image = _line[n].image; }
+        memmove(_line, _line + n, (_count -= n) * sizeof *_line);
+    }
+    return image;
+}
 - (void)stopDecoder {
     if (!_decoder) return;
     VTDecompressionSessionInvalidate(_decoder);
@@ -420,21 +512,26 @@ static void Decoded(void *c, void *frame, OSStatus status, VTDecodeInfoFlags fla
     return js;
 }
 // nil se non cambia nulla per un secondo, o se la pagina ha gesti da consegnare.
-- (NSString *)nextUpdate:(NSMutableData *)blobs {
+- (NSString *)nextUpdate:(NSMutableData *)blobs lead:(double)lead {
     if (!CGRectIsNull(_rough) && CFAbsoluteTimeGetCurrent() - _lastBig > 0.2) {
         CGRect r = _rough;
         _rough = CGRectNull;
         Delta d = {.count = 1, .zones = {{r.origin.x, r.origin.y, CGRectGetMaxX(r), CGRectGetMaxY(r)}}};
         return [self update:d quality:FINE blobs:blobs];
     }
-    BOOL settle = dispatch_semaphore_wait(_ready, dispatch_time(DISPATCH_TIME_NOW, (_shown || !CGRectIsNull(_rough) ? 100 : 1000) * NSEC_PER_MSEC)) != 0;
-    if (settle && (!_shown || CFAbsoluteTimeGetCurrent() - _lastFrame < 0.25)) return nil;
+    double pause = _shown || !CGRectIsNull(_rough) ? 0.1 : 1, now = Now(), until = INFINITY;
+    if (gSpeaker && now - _voice < 0.6 && now - _touch > 2) {
+        until = now - LATER + lead; // lead: quanto ci mette un'immagine ad arrivare ed essere disegnata
+        @synchronized(self) { if (_count) pause = MIN(pause, MAX(0, _line[0].at - until)); }
+    }
+    BOOL settle = dispatch_semaphore_wait(_ready, dispatch_time(DISPATCH_TIME_NOW, pause * NSEC_PER_SEC)) != 0;
+    CVPixelBufferRef next = [self take:until + Now() - now];
+    if (next) settle = NO;
+    else if (settle && (pause < 0.1 || !_shown || CFAbsoluteTimeGetCurrent() - _lastFrame < 0.25)) return nil;
     CVPixelBufferRef frame = _shown;
     if (settle) _shown = NULL; // il ritocco si fa una volta sola
-    else @synchronized(self) {
-        if (_latest) { CVPixelBufferRelease(_shown); frame = _shown = _latest; _latest = NULL; }
-        else if (!_whole) return nil; // un gesto, o un fotogramma già scartato perché vecchio
-    }
+    else if (next) { CVPixelBufferRelease(_shown); frame = _shown = next; }
+    else if (!_whole) return nil; // un gesto, o un fotogramma che deve ancora aspettare
     int w = _w, h = _h;
     Delta d = {.count = 1, .zones = {{0, 0, w, h}}};
     if (frame && CVPixelBufferGetWidth(frame) == w && CVPixelBufferGetHeight(frame) == h) {
@@ -472,30 +569,56 @@ static void Decoded(void *c, void *frame, OSStatus status, VTDecodeInfoFlags fla
 }
 - (void)dealloc {
     if (_format) CFRelease(_format);
-    CVPixelBufferRelease(_latest); CVPixelBufferRelease(_shown); CGColorSpaceRelease(_srgb);
+    if (_audio) AudioConverterDispose(_audio);
+    CVPixelBufferRelease([self take:INFINITY]); CVPixelBufferRelease(_shown); CGColorSpaceRelease(_srgb);
     free(_model);
 }
 @end
 
-// --- Audio: macOS sposta l'uscita su ogni schermo AirPlay nuovo. L'iPad non suona: si rimette dov'era ----------------
+// --- Uscita del suono: macOS la sposta su ogni schermo AirPlay nuovo. Di regola si rimette dov'era ---------------------
+static AudioDeviceID gBefore[2]; // uscita normale e dei suoni di sistema, prima dell'iPad
+
+static AudioObjectPropertyAddress Property(AudioObjectPropertySelector k) { return (AudioObjectPropertyAddress){k, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain}; }
+static BOOL IsIPad(AudioDeviceID d) {
+    CFStringRef name = NULL;
+    UInt32 size = sizeof name;
+    AudioObjectPropertyAddress title = Property(kAudioObjectPropertyName);
+    AudioObjectGetPropertyData(d, &title, 0, NULL, &size, &name);
+    return [CFBridgingRelease(name) isEqual:@NAME];
+}
+static void CheckOutputs(void) {
+    AudioDeviceID ipad = 0;
+    if (gSpeaker) {
+        AudioDeviceID all[64];
+        UInt32 size = sizeof all;
+        AudioObjectPropertyAddress list = Property(kAudioHardwarePropertyDevices);
+        if (AudioObjectGetPropertyData(kAudioObjectSystemObject, &list, 0, NULL, &size, all)) return;
+        for (UInt32 i = 0; i < size / sizeof *all; i++) if (IsIPad(all[i])) ipad = all[i];
+    }
+    for (int k = 0; k < 2; k++) {
+        AudioObjectPropertyAddress which = Property(k ? kAudioHardwarePropertyDefaultSystemOutputDevice : kAudioHardwarePropertyDefaultOutputDevice);
+        AudioDeviceID now = 0;
+        UInt32 size = sizeof now;
+        AudioObjectGetPropertyData(kAudioObjectSystemObject, &which, 0, NULL, &size, &now);
+        BOOL there = IsIPad(now);
+        if (!there) gBefore[k] = now;
+        AudioDeviceID want = gSpeaker ? ipad : gBefore[k];
+        if (want && there != gSpeaker) AudioObjectSetPropertyData(kAudioObjectSystemObject, &which, 0, NULL, sizeof want, &want);
+    }
+}
 static void KeepAudio(void) {
     for (int k = 0; k < 2; k++) {
-        AudioObjectPropertyAddress which = {k ? kAudioHardwarePropertyDefaultSystemOutputDevice : kAudioHardwarePropertyDefaultOutputDevice, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
-        __block AudioDeviceID good = 0;
-        void (^check)(UInt32, const AudioObjectPropertyAddress *) = ^(UInt32 n, const AudioObjectPropertyAddress *changed) {
-            AudioDeviceID now = 0;
-            UInt32 size = sizeof now;
-            AudioObjectGetPropertyData(kAudioObjectSystemObject, &which, 0, NULL, &size, &now);
-            CFStringRef name = NULL;
-            size = sizeof name;
-            AudioObjectPropertyAddress title = {kAudioObjectPropertyName, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
-            AudioObjectGetPropertyData(now, &title, 0, NULL, &size, &name);
-            if (![CFBridgingRelease(name) isEqual:@NAME]) good = now;
-            else if (good) AudioObjectSetPropertyData(kAudioObjectSystemObject, &which, 0, NULL, sizeof good, &good);
-        };
-        check(0, NULL);
-        AudioObjectAddPropertyListenerBlock(kAudioObjectSystemObject, &which, dispatch_get_main_queue(), check);
+        AudioObjectPropertyAddress which = Property(k ? kAudioHardwarePropertyDefaultSystemOutputDevice : kAudioHardwarePropertyDefaultOutputDevice);
+        AudioObjectAddPropertyListenerBlock(kAudioObjectSystemObject, &which, dispatch_get_main_queue(), ^(UInt32 n, const AudioObjectPropertyAddress *changed) {
+            if (!gSpeaker) CheckOutputs(); // con il suono sull'iPad resta libero di sceglierne un'altra dal menu di macOS
+        });
     }
+    CheckOutputs();
+}
+static void UseSpeaker(BOOL ipad) {
+    if (gSpeaker == ipad) return;
+    gSpeaker = ipad;
+    dispatch_async(dispatch_get_main_queue(), ^{ CheckOutputs(); });
 }
 
 // --- Collegamento: preme «iPad 2» in Duplica schermo al posto tuo (Apple riserva a sé il comando diretto) -------------
@@ -675,21 +798,14 @@ static void Touch(const char *gesture, CGPoint origin) {
     }
 }
 
-// --- Collegamento con la pagina dell'iPad: cavo (Inspector) o Wi-Fi (Wireless) ---------------
-@interface Link : NSObject {
-@protected
-    unsigned _width, _height, _drawn;
-    NSMutableData *_blobs;
-}
-@property(readonly) unsigned width, height, drawn;
-@property(readonly) NSMutableData *blobs; // immagini da spedire accanto al JavaScript; nil se viaggia solo testo
-@end
+// --- Collegamento con la pagina ---
 @implementation Link
 // Risposta di R(): dimensione visibile, aggiornamenti disegnati e gesti fatti sullo schermo.
 - (BOOL)heard:(NSString *)value {
     if (![value isKindOfClass:NSString.class] ||
         sscanf(value.UTF8String, "%ux%ux%u", &_width, &_height, &_drawn) != 3) return NO; // caduta, o pagina ricaricata
     NSArray *parts = [value componentsSeparatedByString:@";"];
+    if (parts.count > 1) [gScreen touched];
     for (NSUInteger i = 1; i < parts.count; i++) if (gScreen.running) Touch([parts[i] UTF8String], [gScreen origin]); // non quelli fatti prima del collegamento
     return YES;
 }
@@ -844,9 +960,6 @@ static void Touch(const char *gesture, CGPoint origin) {
 @end
 @implementation Peer
 @end
-@interface Wireless : Link
-@property(readonly) BOOL ready; // l'iPad è collegato e ha dimostrato di avere le chiavi
-@end
 @implementation Wireless {
     nw_listener_t _listener;
     dispatch_queue_t _queue; // tutto ciò che segue si tocca solo da qui
@@ -857,12 +970,17 @@ static void Touch(const char *gesture, CGPoint origin) {
     NSMutableArray<NSString *> *_in;
     dispatch_semaphore_t _any;
     uint64_t _done; // ultimo messaggio eseguito dalla pagina
+    double _shipped[8]; // partenza delle ultime immagini
+    unsigned _images;
+    NSMutableData *_sound; // μ-law stereo in attesa di partire
+    double _soundAt;       // quando va suonato il suo primo campione
     CFAbsoluteTime _heard, _said;
 }
 - (instancetype)init {
     self = [super init];
     _blobs = [NSMutableData data];
     _in = [NSMutableArray array];
+    _sound = [NSMutableData data];
     _any = dispatch_semaphore_create(0);
     _queue = dispatch_queue_create("wireless", dispatch_queue_attr_make_with_qos_class(NULL, QOS_CLASS_USER_INTERACTIVE, 0));
     arc4random_buf(_aes, sizeof _aes);
@@ -1005,7 +1123,9 @@ static void Touch(const char *gesture, CGPoint origin) {
 }
 - (BOOL)attach {
     dispatch_sync(_queue, ^{ self->_used = self->_peer; [self->_in removeAllObjects]; });
-    _done = 0;
+    _done = _images = 0;
+    _lead = 0.05;
+    _sounding = NO;
     return _used != nil;
 }
 - (BOOL)hear:(double)seconds {
@@ -1018,7 +1138,10 @@ static void Touch(const char *gesture, CGPoint origin) {
         NSRange bar = [s rangeOfString:@"|"];
         if (bar.location == NSNotFound) return NO;
         _done = strtoull(s.UTF8String, NULL, 10);
+        _sounding = [s characterAtIndex:MAX(bar.location, 1) - 1] == 's';
+        unsigned before = _drawn;
         if (bar.location + 1 < s.length && ![self heard:[s substringFromIndex:bar.location + 1]]) return NO;
+        for (unsigned i = before; i < _drawn && _drawn <= _images; i++) _lead += (Now() - _shipped[i % 8] - _lead) / 10;
     }
     return same;
 }
@@ -1033,11 +1156,48 @@ static void Touch(const char *gesture, CGPoint origin) {
     });
     _blobs.length = 0;
     if (js.length && !mine) return NO;
+    if (image) _shipped[_images++ % 8] = Now();
     if (!js.length || image) return [self hear:0];
     for (CFAbsoluteTime t = CFAbsoluteTimeGetCurrent(); _done < mine && CFAbsoluteTimeGetCurrent() - t < 5;) if (![self hear:0.1]) return NO;
     return _done >= mine;
 }
 - (BOOL)wait { return [self hear:0.25]; }
+
+// Il suono parte da solo, a pezzi di 1920 campioni (44 ms). μ-law: metà dei dati, e all'iPad basta una tabella.
+#define PIECE 1920
+static uint8_t MuLaw(int v) {
+    int sign = v < 0 ? 0x80 : 0, e = 7;
+    v = MIN(abs(v), 32635) + 132;
+    for (int m = 0x4000; e && !(v & m); m >>= 1) e--;
+    return ~(sign | e << 4 | (v >> (e + 3) & 15));
+}
+- (void)play:(const int16_t *)pcm frames:(unsigned)n at:(double)at {
+    NSMutableData *d = [NSMutableData dataWithLength:n * 2];
+    for (unsigned i = 0; i < n * 2; i++) ((uint8_t *)d.mutableBytes)[i] = MuLaw(pcm[i]);
+    dispatch_async(_queue, ^{
+        double next = self->_soundAt + self->_sound.length / 88200.;
+        if (self->_sound.length && fabs(next - at) > 0.005) [self ship]; // macOS non manda i silenzi: qui c'è un buco
+        if (!self->_sound.length) {
+            self->_soundAt = at;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC), self->_queue, ^{ if (self->_soundAt == at) [self ship]; }); // la coda di un suono finito
+        }
+        [self->_sound appendData:d];
+        if (self->_sound.length >= PIECE * 2) [self ship];
+    });
+}
+- (void)ship {
+    while (_sound.length) {
+        NSMutableData *piece = [[_sound subdataWithRange:NSMakeRange(0, MIN(_sound.length, PIECE * 2))] mutableCopy];
+        NSUInteger had = piece.length;
+        piece.length = PIECE * 2;
+        memset(piece.mutableBytes + had, 0xff, PIECE * 2 - had); // silenzio
+        double zero = floor(_soundAt / 1000) * 1000;             // numeri corti, nella pagina contano solo le differenze
+        if (_peer && _peer == _used) [self say:[NSString stringWithFormat:@"A(%.4f,%.4f)", Now() - zero, _soundAt - zero] blobs:piece to:_peer];
+        [_sound replaceBytesInRange:NSMakeRange(0, had) withBytes:NULL length:0];
+        _soundAt += had / 88200.;
+        if (_sound.length < PIECE * 2) break;
+    }
+}
 - (void)close {
     dispatch_source_cancel(_beat);
     nw_listener_cancel(_listener);
@@ -1071,7 +1231,7 @@ static NSString *const kPage =
      "if(t.g=='m')add('m',p.x,p.y);"
      "if(t.g=='s'){if(!t.on&&(a*a+b*b<16||Date.now()-t.s<40))return;t.on=1;add('s',p.x,p.y,a,b)}"
      "t.x=p.x;t.y=p.y;if(t.g=='w'&&!t.on)swipe(35)};"
-     "document.ontouchend=document.ontouchcancel=function(e){if(!t)return;clearTimeout(t.h);var g=t.g,x=t.x,y=t.y,v=t.v.length?speed():{x:0,y:0};"
+     "document.ontouchend=document.ontouchcancel=function(e){if(window.W&&W.snd&&!window.X){X=new webkitAudioContext;var q=X.createBufferSource();q.buffer=X.createBuffer(1,1,44100);q.connect(X.destination);q.start(0)}if(!t)return;clearTimeout(t.h);var g=t.g,x=t.x,y=t.y,v=t.v.length?speed():{x:0,y:0};"
      "if(!g)add('c',x,y);if(g=='m')add('u',x,y);"
      "if(g=='w'){if(!t.on)swipe(12);if(!t.on)add('e',0,0)}" // un colpetto corto, o un dito alzato prima degli altri
      "if(g=='s'&&t.on){if(Math.abs(v.x)+Math.abs(v.y)<.15)add('e',0,0);else roll=setInterval(function(){add('i',x,y,v.x*16,v.y*16);v.x*=.955;v.y*=.955;"
@@ -1092,6 +1252,16 @@ static NSString *const kPage =
      "else{b=atob(b);var n=b.length;a=new Uint8Array(n);while(n--)a[n]=b.charCodeAt(n)}"
      "i.x0=arguments[k];i.y0=arguments[k+1];u.i.push(i);i.onload=i.onerror=function(){u.n--;go()};"
      "i.src=URL.createObjectURL(new Blob([a],{type:'image/jpeg'}))}go()};"
+     // A(adesso, quando): suona B all'istante giusto. Le due ore sono del Mac; o è la differenza con l'orologio audio
+     // dell'iPad, presa dal messaggio arrivato più in fretta negli ultimi 5-10 s. I pezzi si attaccano senza buchi e la
+     // velocità corregge di pochi millesimi la deriva fra i due orologi. Un pezzo arrivato tardi si butta: mai fuori tempo.
+     "var L=[];for(var k=0;k<256;k++){var u=~k&255,v=(((u&15)<<3)+132<<(u>>4&7))-132;L[k]=(u&128?-v:v)/32768}"
+     "window.A=function(now,at){if(!window.X||!X.currentTime)return;var c=X.currentTime,o=c-now,n=B.length/2;"
+     "if(!(c-A.t<5&&c>=A.t)){A.p=c-A.t<10&&c>=A.t?A.q:o;A.q=o;A.t=c}A.q=Math.min(A.q,o);"
+     "at+=Math.min(A.p,A.q);var e=A.n-at,g=1;if(!(Math.abs(e)<.06)){A.n=at;e=0}if(A.n<c+.005){A.late=(A.late||0)+1;A.n=0;return}"
+     "if(Math.abs(e)>.004)g=1+Math.max(-.004,Math.min(.004,e/10));"
+     "var s=X.createBufferSource(),b=(A.b=A.b||[]).length<30?X.createBuffer(2,n,44100):A.b.shift(),l=b.getChannelData(0),r=b.getChannelData(1);A.b.push(b);"
+     "for(var k=0;k<n;k++){l[k]=L[B[2*k]];r[k]=L[B[2*k+1]]}s.buffer=b;s.playbackRate.value=g;s.connect(X.destination);s.start(A.n);A.n+=n/44100/g};"
      // J(indirizzi, chiavi): si collega al Mac via Wi-Fi e si ricollega da sola. Vedi Wireless. W.use = il Mac disegna da qui.
      "window.J=function(urls,ke,km){if(window.W)W.quit();"
      "var S=crypto.webkitSubtle,H={name:'HMAC',hash:{name:'SHA-256'}},w=window.W={on:0,use:0},s=null,tries=0,end=0,last=0;"
@@ -1102,7 +1272,7 @@ static NSString *const kPage =
      "function tag(way,n,b){var a=new Uint8Array(25+b.length);a[0]=way;a.set(salt,1);new DataView(a.buffer).setUint32(17,n,true);a.set(b,25);return a}"
      "c.onclose=function(){if(s==c){s=null;w.on=0;setTimeout(function(){if(!s)open(k)},tries<60?700:5000)}};"
      "w.drop=function(){c.onclose();c.close()};"
-     "w.say=function(){if(said)return;said=1;o=o.then(function(){said=0;var v=crypto.getRandomValues(new Uint8Array(16)),t=got+'|'+(w.use?R():''),b=new Uint8Array(t.length);"
+     "w.say=function(){if(said)return;said=1;o=o.then(function(){said=0;var v=crypto.getRandomValues(new Uint8Array(16)),t=got+(window.X&&X.currentTime?'s|':'|')+(w.use?R():''),b=new Uint8Array(t.length);"
      "for(var j=0;j<t.length;j++)b[j]=t.charCodeAt(j);return S.encrypt({name:'AES-CBC',iv:v},k[0],b).then(function(x){b=new Uint8Array(16+x.byteLength);b.set(v);b.set(new Uint8Array(x),16);"
      "return S.sign(H,k[1],tag(105,put++,b))}).then(function(x){var a=new Uint8Array(32+b.length);a.set(new Uint8Array(x));a.set(b,32);if(c.readyState==1)c.send(a)})})['catch'](function(){c.close()})};"
      "c.onmessage=function(m){var d=new Uint8Array(m.data),b=d.subarray(32);last=Date.now();if(!salt){salt=d;w.on=1;tries=0;w.say();return}"
@@ -1141,8 +1311,6 @@ static BOOL Locked(void) {
     NSDictionary *session = CFBridgingRelease(CGSessionCopyCurrentDictionary());
     return CGDisplayIsAsleep(CGMainDisplayID()) || [session[@"CGSSessionScreenIsLocked"] boolValue];
 }
-static Wireless *gNet; // c'è solo se il Wi-Fi è scelto o può servire
-
 static void Mirror(AMDevice device, Link *web) {
     BOOL over = web == gNet;
     if (![web attach]) {
@@ -1210,12 +1378,17 @@ static void Mirror(AMDevice device, Link *web) {
             continue;
         }
         was = YES;
+        if (over && gSound != gSpeaker) {
+            UseSpeaker(gSound);
+            up = [web run:[NSString stringWithFormat:@"W.snd=%d", gSound]];
+        }
+        BOOL mute = gSpeaker && !gNet.sounding;
         if (gWifi && !over) Status(@"arrow.triangle.2.circlepath", NSColor.secondaryLabelColor, L(@"Passo al Wi-Fi…", @"Switching to Wi-Fi…"),
             L(@"Non staccare ancora il cavo.", @"Don't unplug the cable yet."), nil, NULL);
         else Status(@"checkmark.circle.fill", NSColor.systemGreenColor, over ? L(@"Collegato via Wi-Fi", @"Connected over Wi-Fi") : L(@"Collegato", @"Connected"),
-            trouble ?: over && gDevice ? L(@"Ora puoi staccare il cavo.", @"You can unplug the cable now.") :
+            trouble ?: mute ? L(@"Tocca una volta l'iPad per accendere il suono.", @"Tap the iPad once to turn its sound on.") : over && gDevice ? L(@"Ora puoi staccare il cavo.", @"You can unplug the cable now.") :
             L(@"Chiudi questa finestra per scollegare l'iPad.", @"Close this window to disconnect the iPad."), nil, NULL);
-        NSString *js = [gScreen nextUpdate:web.blobs];
+        NSString *js = [gScreen nextUpdate:web.blobs lead:web.lead];
         CFAbsoluteTime t1 = CFAbsoluteTimeGetCurrent();
         if (js) { sent++; updates++; bytes += web.blobs.length ?: js.length * 3 / 4; }
         up = [web run:js ?: @""];
@@ -1229,6 +1402,7 @@ static void Mirror(AMDevice device, Link *web) {
         }
     }
     if (gClose) Touch(gClose, [gScreen origin]); // mai lasciare il mouse premuto
+    if (over) UseSpeaker(NO);
     BOOL left = over && !gWifi;
     if (up && (gQuit || left)) [web run:[NSString stringWithFormat:@"document.body.innerHTML='<p style=\"color:#888;font:24px sans-serif;text-align:center;padding-top:35%%\">%@</p>'%@",
         // via Wi-Fi il Mac non può spegnere lo schermo dell'iPad, che a batteria si scaricherebbe
@@ -1323,6 +1497,11 @@ static void Loop(void) {
 - (void)chooseAuto:(NSButton *)sender {
     gAuto = sender.state;
     [NSUserDefaults.standardUserDefaults setBool:gAuto forKey:@"automatic"];
+}
+- (void)chooseSound:(NSSegmentedControl *)sender {
+    gSound = sender.selectedSegment;
+    [NSUserDefaults.standardUserDefaults setBool:gSound forKey:@"sound"];
+    [gScreen wake];
 }
 - (void)openSettings:(id)sender {
     [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:@"x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"]];
@@ -1419,6 +1598,7 @@ int main(int argc, const char *argv[]) {
         [windows addItemWithTitle:L(@"Riduci a icona", @"Minimize") action:@selector(performMiniaturize:) keyEquivalent:@"m"];
         [windows addItemWithTitle:L(@"Chiudi e scollega", @"Close and Disconnect") action:@selector(performClose:) keyEquivalent:@"w"];
         gAuto = [NSUserDefaults.standardUserDefaults boolForKey:@"automatic"];
+        gSound = [NSUserDefaults.standardUserDefaults boolForKey:@"sound"];
         NSWindow *window = StatusWindow();
         Status(@"ellipsis", NSColor.secondaryLabelColor, L(@"Avvio…", @"Starting…"), L(@"Cerco l'iPad.", @"Looking for the iPad."), nil, NULL);
         [window center];
