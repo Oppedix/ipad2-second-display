@@ -24,6 +24,7 @@
 #import <ifaddrs.h>
 #import <net/if.h>
 #import <pthread/qos.h>
+#import <Carbon/Carbon.h>
 #import <sys/socket.h>
 #import "raop.h"
 #import "dnssd.h"
@@ -1054,6 +1055,69 @@ static void Type(unsigned c) {
 // --- Tocchi sull'iPad -> mouse del Mac ------------------------------------------------------
 static const char *gClose; // gesto che chiude quello in corso, se il collegamento cade a metà
 
+// I tasti che la tastiera dell'iPad non ha. c, v e z si cercano nella tastiera del Mac: sulle AZERTY e QWERTZ stanno altrove,
+// e al posto di Annulla si chiuderebbe la finestra.
+static CGKeyCode gKeys[] = {53, 48, 123, 125, 126, 124, 8, 9, 6}; // Esc Tab ← ↓ ↑ → c v z
+static void FindKeys(void) { // shortcut: solo all'avvio; se cambi tastiera mentre l'app è aperta va riaperta
+    TISInputSourceRef source = TISCopyCurrentASCIICapableKeyboardLayoutInputSource();
+    CFDataRef layout = source ? TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData) : NULL;
+    for (CGKeyCode key = 0; layout && key < 50; key++) {
+        UInt32 dead = 0;
+        UniCharCount n = 0;
+        UniChar u[4] = {0};
+        UCKeyTranslate((const UCKeyboardLayout *)CFDataGetBytePtr(layout), key, kUCKeyActionDisplay, 0, LMGetKbdType(), kUCKeyTranslateNoDeadKeysMask, &dead, 4, &n, u);
+        for (int i = 0; i < 3; i++) if (n == 1 && u[0] == "cvz"[i]) gKeys[6 + i] = key;
+    }
+    if (source) CFRelease(source);
+}
+static void Strike(int i) {
+    if (i < 0 || i >= sizeof gKeys / sizeof *gKeys) return;
+    for (int down = 1; down >= 0; down--) {
+        CGEventRef e = CGEventCreateKeyboardEvent(NULL, gKeys[i], down);
+        CGEventSetFlags(e, i > 5 ? kCGEventFlagMaskCommand : 0);
+        CGEventPost(kCGHIDEventTap, e);
+        CFRelease(e);
+    }
+}
+// --- «Indietro»: ogni app lo dichiara nei suoi menu, e lo spegne quando non c'è dove tornare. Tutto da Desk() ----------
+static volatile BOOL gBackward; // c'è dove tornare: il pulsante sull'iPad si vede
+static id BackItem(void) {      // voce di menu dell'app davanti, se la sua finestra è sull'iPad e non c'è la schermata iniziale
+    static pid_t pid;
+    static id item;
+    static int looks;
+    __block pid_t now = 0;
+    dispatch_sync(dispatch_get_main_queue(), ^{ if (!gHome.visible) now = NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier; });
+    if (!now || now == getpid()) return nil;
+    id app = CFBridgingRelease(AXUIElementCreateApplication(now));
+    AXUIElementSetMessagingTimeout((__bridge AXUIElementRef)app, 0.5);
+    id window = Children((__bridge AXUIElementRef)app, kAXFocusedWindowAttribute).firstObject;
+    CGRect r = window ? Frame((__bridge AXUIElementRef)window) : CGRectNull;
+    if (CGRectIsNull(r) || !CGRectContainsPoint(CGDisplayBounds([gScreen display]), CGPointMake(CGRectGetMidX(r), CGRectGetMidY(r)))) return nil;
+    CFTypeRef alive = NULL;
+    if (item && now == pid && !AXUIElementCopyAttributeValue((__bridge AXUIElementRef)item, kAXEnabledAttribute, &alive)) { CFRelease(alive); return item; }
+    if (now != pid) looks = 0;
+    pid = now;
+    item = nil;
+    if (looks++ > 2) return nil; // qualche app, come Firefox, riempie i menu solo dopo che qualcuno li ha guardati
+    NSSet *names = [NSSet setWithArray:@[@"Back", @"Indietro", @"Zurück", @"Précédent", @"Atrás", @"Voltar"]]; // o ⌘[, che macOS però cambia con la tastiera
+    for (id bar in Children((__bridge AXUIElementRef)app, kAXMenuBarAttribute)) for (id m in Children((__bridge AXUIElementRef)bar, kAXChildrenAttribute))
+        for (id list in Children((__bridge AXUIElementRef)m, kAXChildrenAttribute)) for (id i in Children((__bridge AXUIElementRef)list, kAXChildrenAttribute)) {
+            CFArrayRef v = NULL;
+            AXUIElementCopyMultipleAttributeValues((__bridge AXUIElementRef)i, (__bridge CFArrayRef)@[(id)kAXTitleAttribute, (id)kAXMenuItemCmdCharAttribute], 0, &v);
+            NSArray *both = CFBridgingRelease(v);
+            if (both.count == 2 && ([names containsObject:both[0]] || [both[1] isEqual:@"["])) return item = i;
+        }
+    return nil;
+}
+static void LookBack(void) {
+    id item = BackItem();
+    BOOL yes = item && Flag((__bridge AXUIElementRef)item, kAXEnabledAttribute);
+    if (yes != gBackward) { gBackward = yes; [gScreen wake]; }
+}
+static void LookSoon(void) { // la pagina dopo può metterci un po'
+    static const double after[] = {0.3, 1.2, 3};
+    for (int i = 0; i < 3; i++) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, after[i] * NSEC_PER_SEC), Desk(), ^{ LookBack(); });
+}
 static void Scroll(CGPoint p, double dx, double dy, int phase, int momentum) {
     static double rx, ry; // resto sotto il pixel, per non perdere gli scorrimenti lenti
     rx += dx; ry += dy;
@@ -1097,8 +1161,14 @@ static void Touch(const char *gesture, CGPoint origin) {
     char k; double x, y, a, b;
     if (sscanf(gesture, "%c,%lf,%lf,%lf,%lf", &k, &x, &y, &a, &b) != 5) return;
     if (k == 't') { Type(x); return; }
-    if (k == 'h') { dispatch_async(dispatch_get_main_queue(), ^{ gHome.visible ? [gHome orderOut:nil] : ShowHome(); }); return; }
-    if (k == 'k') { dispatch_async(Desk(), ^{ gVisible = x; Fill(0); }); return; }
+    if (k == 'h') { dispatch_async(dispatch_get_main_queue(), ^{ gHome.visible ? [gHome orderOut:nil] : ShowHome(); }); LookSoon(); return; }
+    if (k == 'k') {
+        if (getenv("IPAD2_LOG")) fprintf(stderr, "Tastiera dell'iPad: libero %.0f, innerHeight %.0f\n", x, y);
+        dispatch_async(Desk(), ^{ gVisible = x; Fill(0); });
+        return;
+    }
+    if (k == 'q') { Strike(x); return; }
+    if (k == 'b') { dispatch_async(Desk(), ^{ id item = BackItem(); if (item) Press(item); }); LookSoon(); return; }
     __block CGPoint p = CGPointMake(origin.x + round(x), origin.y + round(y));
     void (^post)(CGEventType, CGMouseButton) = ^(CGEventType type, CGMouseButton button) {
         CGEventRef e = CGEventCreateMouseEvent(NULL, type, p, button);
@@ -1137,6 +1207,7 @@ static void Touch(const char *gesture, CGPoint origin) {
     if (k == 'p') gClose = "e,0,0,0,0"; // il puntatore è già sull'iPad quando il gesto verrà riconosciuto
     if (k == 'w') ThreeFingers(a);
     if (strchr("curew", k)) {
+        if (gWifi) LookSoon();
         active = NO;
         gClose = NULL;
         CGPoint there = put, back = home;
@@ -1593,23 +1664,40 @@ static NSString *const kPage =
      // Se l'iPad è stato girato, l'ultima immagine resta in vista, adattata, finché non arriva la prima nella forma nuova.
      "window.size=function(){var w=cs[0].width=cs[1].width=vw(),h=cs[0].height=cs[1].height=vh();"
      "if(old){var q=Math.min(w/old.width,h/old.height),a=old.width*q,b=old.height*q;C.drawImage(old,(w-a)/2,(h-b)/2,a,b);old=0}};"
-     // Via Wi-Fi, sul bordo destro: schermata iniziale e tastiera. iOS apre la tastiera solo da un tocco diretto, quindi il
-     // pulsante sta qui. K tiene sempre "xx": da come cambia si capisce cosa hai scritto o cancellato.
-     "function bar(){var b=document.createElement('div');b.style.cssText='position:absolute;right:0;top:'+(vh()/2-54)+'px;width:48px;height:108px;background:rgba(35,35,40,.6);border-radius:14px 0 0 14px;z-index:9;-webkit-transform:translateZ(0)';"
-     "b.innerHTML='<svg width=48 height=54 fill=none stroke=#fff stroke-width=2><path d=M13,28L24,18L35,28M16,26V38H32V26 /></svg><svg width=48 height=54 fill=none stroke=#fff stroke-width=2><path d=M11,17H37V35H11ZM15,22H17M20,22H22M25,22H27M30,22H33M15,26H17M20,26H22M25,26H27M30,26H33M18,31H30 /></svg>';"
+     // Via Wi-Fi, sul bordo destro: indietro (solo se l'app ha dove tornare), schermata iniziale e tastiera. iOS apre la
+     // tastiera solo da un tocco diretto, quindi il pulsante sta qui. K tiene sempre "xx": da come cambia si capisce cosa hai
+     // scritto o cancellato. r = tasti che la tastiera dell'iPad non ha, appena sopra. M = cerchio sotto il dito: lo disegna
+     // l'iPad da solo, così il tocco si vede subito anche se il Wi-Fi è lento. low = altezza libera con la tastiera aperta.
+     "var M=0;function mark(x,y,s){M.style.webkitTransition='none';M.style.webkitTransform='translate3d('+x+'px,'+y+'px,0) scale('+s+')';M.style.opacity=1}"
+     "function fade(){if(M){M.style.webkitTransition='opacity .25s';M.style.opacity=0}}"
+     "function bar(){var b=document.createElement('div'),r=document.createElement('div'),on=0,top=vh()/2-54,y=0,moved=0,low=0;M=document.createElement('div');"
+     "M.style.cssText='position:absolute;left:-28px;top:-28px;width:56px;height:56px;box-sizing:border-box;border-radius:28px;background:rgba(130,130,140,.4);border:1px solid rgba(255,255,255,.7);opacity:0;z-index:7';"
+     "b.style.cssText='position:absolute;right:0;width:48px;background:rgba(35,35,40,.6);border-radius:14px 0 0 14px;z-index:9;-webkit-transform:translateZ(0)';"
+     "b.innerHTML='<svg style=display:none width=48 height=54 fill=none stroke=#fff stroke-width=2><path d=M28,16L17,27L28,38 /></svg><svg width=48 height=54 fill=none stroke=#fff stroke-width=2><path d=M13,28L24,18L35,28M16,26V38H32V26 /></svg><svg width=48 height=54 fill=none stroke=#fff stroke-width=2><path d=M11,17H37V35H11ZM15,22H17M20,22H22M25,22H27M30,22H33M15,26H17M20,26H22M25,26H27M30,26H33M18,31H30 /></svg>';"
+     "function place(){var h=on?162:108;b.style.height=h+'px';b.style.top=Math.max(0,Math.min((low||vh())-h,top+108-h))+'px'}place();"
+     "W.back=function(v){on=v;b.firstChild.style.display=v?'inline':'none';place()};"
+     "var it=/^it/.test(navigator.language);r.style.cssText='position:absolute;left:0;width:100%;height:40px;display:none;background:rgba(35,35,40,.95);color:#fff;font:17px/40px -apple-system,sans-serif;text-align:center;z-index:8;-webkit-transform:translateZ(0)';"
+     "r.innerHTML=['Esc','Tab','\\u2190','\\u2193','\\u2191','\\u2192',it?'Copia':'Copy',it?'Incolla':'Paste',it?'Annulla':'Undo'].map(function(x){return'<div style=float:left;width:11.11%;border-radius:8px>'+x+'</div>'}).join('');"
+     "r.ontouchstart=function(e){e.preventDefault();e.stopPropagation();var k=Math.min(8,Math.floor(e.changedTouches[0].pageX/vw()*9));r.children[k].style.background='#667';add('q',k,0)};"
+     "r.ontouchmove=function(e){e.preventDefault();e.stopPropagation()};r.ontouchend=r.ontouchcancel=function(e){e.preventDefault();e.stopPropagation();for(var k=0;k<9;k++)r.children[k].style.background=''};"
      "K=document.createElement('textarea');K.value='xx';K.setAttribute('autocapitalize','off');K.setAttribute('autocorrect','off');K.setAttribute('spellcheck','false');"
-     "K.style.cssText='position:absolute;left:0;top:0;width:1px;height:1px;padding:0;border:0;opacity:0;font-size:16px';document.body.appendChild(K);document.body.appendChild(b);var y=0,moved=0;"
+     "K.style.cssText='position:absolute;left:0;top:0;width:1px;height:1px;padding:0;border:0;opacity:0;font-size:16px';[K,M,r,b].forEach(function(x){document.body.appendChild(x)});"
      "b.ontouchstart=function(e){e.preventDefault();e.stopPropagation();y=e.touches[0].pageY;moved=0};"
-     "b.ontouchmove=function(e){e.preventDefault();e.stopPropagation();var d=e.touches[0].pageY-y;if(!moved&&Math.abs(d)<12)return;moved=1;y+=d;b.style.top=Math.max(0,Math.min(vh()-108,parseFloat(b.style.top)+d))+'px'};"
-     "b.ontouchend=function(e){e.preventDefault();e.stopPropagation();sound();if(moved)return;if(y-parseFloat(b.style.top)<54)add('h',0,0);else if(W.kb)K.blur();else K.focus()};"
+     "b.ontouchmove=function(e){e.preventDefault();e.stopPropagation();var d=e.touches[0].pageY-y;if(!moved&&Math.abs(d)<12)return;moved=1;y+=d;top=Math.max(0,Math.min(vh()-108,top+d));place()};"
+     "b.ontouchend=function(e){e.preventDefault();e.stopPropagation();sound();if(moved)return;var k=Math.floor((y-parseFloat(b.style.top))/54)+(on?0:1);if(!k)add('b',0,0);else if(k==1)add('h',0,0);else if(W.kb)K.blur();else K.focus()};"
      "K.oninput=function(){var v=K.value,n=0;while(n<2&&v[n]=='x')n++;for(var j=n;j<2;j++)add('t',8,0);for(j=n;j<v.length;j++){var c=v.charCodeAt(j);"
      "if(c>=55296&&c<56320)c=(c-55296)*1024+v.charCodeAt(++j)-56320+65536;add('t',c==10?13:c,0)}K.value='xx';K.setSelectionRange(2,2)};"
-     "K.onfocus=function(){W.kb=1;K.setSelectionRange(2,2);setTimeout(function(){scrollTo(0,0);if(W.kb)add('k',C.canvas.height-(C.canvas.width<C.canvas.height?313:407),0)},350)};" // altezza della tastiera di iOS 9
-     "K.onblur=function(){W.kb=0;scrollTo(0,0);add('k',0,0)};window.onorientationchange=function(){K.blur()}}"
+     // innerHeight dice quanto resta libero; se non lo dice, valgono le altezze della tastiera di iOS 9
+     "function room(){return innerHeight>150&&innerHeight<vh()-100?innerHeight:C.canvas.height-(C.canvas.width<C.canvas.height?313:407)}"
+     "function open(){var h=room()-40;if(!W.kb||h==low)return;scrollTo(0,0);low=h;r.style.top=h+'px';r.style.display='block';place();add('k',h,innerHeight)}"
+     "K.onfocus=function(){W.kb=1;K.setSelectionRange(2,2);setTimeout(open,350);setTimeout(open,900)};"
+     "K.onblur=function(){W.kb=low=0;r.style.display='none';place();scrollTo(0,0);add('k',0,0)};window.onorientationchange=function(){K.blur()}}"
      "function sound(){if(W.snd&&!window.X){X=new webkitAudioContext;var q=X.createBufferSource();q.buffer=X.createBuffer(1,1,44100);q.connect(X.destination);q.start(0)}}"
      "if(window.W){W.kb=W.late=0;if(W.use)bar()}"
      // E = gesti da consegnare al Mac [tipo,x,y,a,b]: c clic, r destro, d/m/u trascina, s scorri di a,b, i inerzia, e fine
      // scorrimento, p terzo dito appoggiato, w tre dita (a: 1 sinistra, 2 destra, 3 su, 4 giù), una volta per gesto.
+     // Via Wi-Fi (M) un dito scorre, come su ogni iPad. Dopo mezzo secondo fermo il cerchio cresce: da lì spostarlo trascina,
+     // alzarlo è il clic destro. Toccare mentre scorre ancora per inerzia la ferma e basta.
      // Il primo gesto in coda sveglia il Mac con un messaggio della console: nessuno deve chiedere di continuo.
      "window.E=[];var t=null,roll=0;"
      "function tell(){if(window.W&&W.use){if(W.on)W.say()}else console.log('gesto')}"
@@ -1617,20 +1705,20 @@ static NSString *const kPage =
      "function mid(e){var x=0,y=0,n=e.touches.length;for(var k=0;k<n;k++){x+=e.touches[k].pageX/n;y+=e.touches[k].pageY/n}return{x:x,y:y}}"
      "function stop(){if(roll){clearInterval(roll);roll=0;add('e',0,0)}}"
      "function speed(){var l=t.v[t.v.length-1],f=t.v[0],q=l.t-f.t;return q>0&&Date.now()-l.t<60?{x:(l.x-f.x)/q,y:(l.y-f.y)/q}:{x:0,y:0}}"
-     "document.ontouchstart=function(e){e.preventDefault();stop();var p=mid(e),n=e.touches.length;"
-     "if(n==1){t={x:p.x,y:p.y,v:[],s:Date.now(),h:setTimeout(function(){if(t&&!t.g){add('r',t.x,t.y);t=null}},600)};return}"
+     "document.ontouchstart=function(e){e.preventDefault();var p=mid(e),n=e.touches.length,q=M&&roll;stop();"
+     "if(n==1){t={x:p.x,y:p.y,v:[],s:Date.now(),q:q,h:setTimeout(function(){if(!t||t.g)return;if(M){t.k=1;mark(t.x,t.y,1.6)}else{add('r',t.x,t.y);t=null}},M?500:600)};if(M)mark(p.x,p.y,1);return}fade();"
      // spesso due o tre dita arrivano nello stesso istante: allora non c'è nessun gesto a un dito da chiudere
      "if(t){clearTimeout(t.h);if(t.g=='m')add('u',t.x,t.y);if((t.g=='s'&&t.on)||(t.g=='w'&&!t.on))add('e',0,0)}"
      "t={x:p.x,y:p.y,X:p.x,Y:p.y,v:[],s:Date.now(),g:n==2?'s':n==3?'w':'-'};if(n==3)add('p',p.x,p.y)};"
      "function swipe(min){var a=t.x-t.X,b=t.y-t.Y;if(a*a+b*b<min*min)return;t.on=1;add('w',t.X,t.Y,Math.abs(a)>Math.abs(b)?(a<0?1:2):(b<0?3:4))}"
      "document.ontouchmove=function(e){e.preventDefault();if(!t)return;var p=mid(e),a=p.x-t.x,b=p.y-t.y;"
      "t.v.push({t:Date.now(),x:p.x,y:p.y});while(t.v.length>2&&t.v[t.v.length-1].t-t.v[0].t>100)t.v.shift();"
-     "if(!t.g){if(a*a+b*b<100||Date.now()-t.s<60)return;clearTimeout(t.h);t.g='m';add('d',t.x,t.y)}"
-     "if(t.g=='m')add('m',p.x,p.y);"
+     "if(!t.g){if(a*a+b*b<100||Date.now()-t.s<60)return;clearTimeout(t.h);if(M&&!t.k){t.g='s';t.on=1;fade()}else{t.g='m';add('d',t.x,t.y)}}"
+     "if(t.g=='m'){add('m',p.x,p.y);if(M)mark(p.x,p.y,1.6)}"
      "if(t.g=='s'){if(!t.on&&(a*a+b*b<16||Date.now()-t.s<40))return;t.on=1;add('s',p.x,p.y,a,b)}"
      "t.x=p.x;t.y=p.y;if(t.g=='w'&&!t.on)swipe(35)};"
-     "document.ontouchend=document.ontouchcancel=function(e){if(window.W)sound();if(!t)return;clearTimeout(t.h);var g=t.g,x=t.x,y=t.y,v=t.v.length?speed():{x:0,y:0};"
-     "if(!g)add('c',x,y);if(g=='m')add('u',x,y);"
+     "document.ontouchend=document.ontouchcancel=function(e){if(window.W)sound();fade();if(!t)return;clearTimeout(t.h);var g=t.g,x=t.x,y=t.y,v=t.v.length?speed():{x:0,y:0};"
+     "if(!g){if(t.k)add('r',x,y);else if(!t.q)add('c',x,y)}if(g=='m')add('u',x,y);"
      "if(g=='w'){if(!t.on)swipe(12);if(!t.on)add('e',0,0)}" // un colpetto corto, o un dito alzato prima degli altri
      "if(g=='s'&&t.on){if(Math.abs(v.x)+Math.abs(v.y)<.15)add('e',0,0);else roll=setInterval(function(){add('i',x,y,v.x*16,v.y*16);v.x*=.955;v.y*=.955;"
      "if(Math.abs(v.x)+Math.abs(v.y)<.03)stop()},16)}t=null};"
@@ -1747,7 +1835,7 @@ static BOOL Mirror(AMDevice device, Link *web) {
     BOOL up = YES, was = NO;
     CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent(), ipad = 0, invited = 0, turned = 0;
     NSString *trouble = nil;
-    BOOL again = NO;
+    BOOL again = NO, back = NO; // back: il pulsante «indietro» si vede
     // esce se il cavo si stacca, la pagina si chiude o l'iPad viene girato: il chiamante riprova da capo
     while (up && !gQuit && !(over && !gWifi)) @autoreleasepool {
         gSeen = CFAbsoluteTimeGetCurrent();
@@ -1803,10 +1891,11 @@ static BOOL Mirror(AMDevice device, Link *web) {
             trouble ?: mute ? L(@"Tocca una volta l'iPad per accendere il suono.", @"Tap the iPad once to turn its sound on.") : over && gDevice ? L(@"Ora puoi staccare il cavo.", @"You can unplug the cable now.") :
             L(@"Chiudi questa finestra per scollegare l'iPad.", @"Close this window to disconnect the iPad."), nil, NULL);
         NSString *js = [gScreen nextUpdate:web.blobs lead:web.lead];
+        NSString *also = over && gBackward != back ? [NSString stringWithFormat:@";W.back(%d)", back = gBackward] : @""; // dopo l'immagine: un errore non deve fermarla
         CFAbsoluteTime t1 = CFAbsoluteTimeGetCurrent();
         if (js) { sent++; updates++; bytes += web.blobs.length ?: js.length * 3 / 4; }
         BOOL heavy = web.blobs.length > 1 << 16; // via Wi-Fi: meglio aspettare che sia arrivata e mandare poi la più recente
-        up = js ? [web run:js] : [web idle];
+        up = js || also.length ? [web run:[js ?: @"" stringByAppendingString:also]] : [web idle];
         while (up && (int)(sent - web.drawn) > !heavy) up = [web wait]; // aspetta l'iPad: meglio saltare che accumulare ritardo
         CFAbsoluteTime t = CFAbsoluteTimeGetCurrent();
         if (js) ipad += t - t1;
@@ -2082,6 +2171,7 @@ int main(int argc, const char *argv[]) {
         AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)@{(__bridge id)kAXTrustedCheckOptionPrompt : @YES}); // la richiesta compare solo se manca il permesso
         void *subscription;
         AMDeviceNotificationSubscribe(DeviceChanged, 0, 0, NULL, &subscription);
+        FindKeys();
         [NSThread detachNewThreadWithBlock:^{ Loop(); }];
         [NSApp run];
         (void)activity;

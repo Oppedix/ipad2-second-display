@@ -24,4 +24,18 @@ G.forEach((g,gi)=>{const t0=p.now()+2000;p.adv(t0);p.take();const E=[];for(const
  if(g.max==3){three++;const F=g.ev.filter(e=>e[2].length==3),m=v=>['pageX','pageY'].map(q=>v.reduce((s,x)=>s+x[q],0)/3),A=m(F[0][2]),Z=m(F[F.length-1][2]),dx=Z[0]-A[0],dy=Z[1]-A[1];
   ok=kinds=='pw'&&E[1][3]==(Math.abs(dx)>Math.abs(dy)?(dx<0?1:2):(dy<0?3:4))}else ok=/^(c|dm*u|r)$/.test(kinds);
  if(!ok){bad++;console.log('gesto',gi,'con',g.max,'dita:',kinds||'ignorato')}});
-console.log('gesti veri: '+(G.length-bad)+' su '+G.length+' riconosciuti ('+three+' a tre dita)');process.exit(bad||!three?1:0);
+const wrong=bad; // solo quelli registrati
+// Via Wi-Fi un dito scorre, da fermo per mezzo secondo trascina o fa il clic destro. Ogni caso: [passi [ms, x, y] o [ms] per alzare il dito, gesti attesi]
+vm.runInContext('M={style:{}}',p.g);
+const one=(steps)=>{const t0=p.now();for(const[t,x,y,k]of steps){p.adv(t0+t);p.g.document['ontouch'+(x===undefined?'end':k||'move')]({preventDefault(){},touches:x===undefined?[]:[{pageX:x,pageY:y}]})}};
+const slide=(from,to,step)=>{const v=[];for(let i=0;i<=8;i++)v.push([from+i*20,500,400-i*step]);v.push([to]);return v};
+for(const[name,steps,wait,want]of[
+ ['tocco',[[0,500,400,'start'],[80]],300,/^c$/],
+ ['scorrimento lento, senza inerzia',[[0,500,400,'start'],...slide(80,600,15)],900,/^s+e$/],
+ ['scorrimento lanciato',[[0,500,400,'start'],...slide(80,245,15)],3000,/^s+i+e$/],
+ ['fermo e poi trascina',[[0,500,400,'start'],...slide(560,900,15)],300,/^dm+u$/],
+ ['fermo e alza: clic destro',[[0,500,400,'start'],[650]],300,/^r$/]]){
+  one(steps);p.adv(p.now()+wait);const got=p.take().map(e=>e[0]).join('');if(!want.test(got)){bad++;console.log('un dito, '+name+': '+got)}}
+one([[0,500,400,'start'],...slide(80,245,15)]);p.adv(p.now()+100);p.take();one([[0,500,400,'start'],[60]]);{const got=p.take().map(e=>e[0]).join('');if(got!='e'){bad++;console.log('un dito, fermare l\'inerzia: '+got)}}
+if(!bad)console.log('un dito via Wi-Fi: scorre, trascina, clic destro, ferma: OK');
+console.log('gesti veri: '+(G.length-wrong)+' su '+G.length+' riconosciuti ('+three+' a tre dita)');process.exit(bad||!three?1:0);

@@ -56,7 +56,9 @@ Close the Mac window to stop. The display goes away and the iPad goes to sleep.
 2. With the cable still in, choose **Wi-Fi** in the Mac window.
 3. When it says **Connected over Wi-Fi**, unplug.
 
-The iPad shows its home screen. The small tab on its right edge has two buttons: **Home** and **Keyboard**. Drag the tab up or down if it's in the way.
+The iPad shows its home screen. The small tab on its right edge has two buttons: **Home** and **Keyboard**. **Back** joins them whenever the app you're using has somewhere to go back to. Drag the tab up or down if it's in the way.
+
+With the keyboard open, a row above it adds the keys the iPad doesn't have: Esc, Tab, arrows, Copy, Paste and Undo.
 
 At the top of the home screen:
 
@@ -86,6 +88,14 @@ Good to know:
 | Slide two fingers | Scroll |
 | Swipe three fingers left or right | Switch desktop |
 | Swipe three fingers up or down | Open or close Mission Control |
+
+Over Wi-Fi, one finger works like on any iPad, and a circle shows where you touched:
+
+| On the iPad, over Wi-Fi | On the Mac |
+| --- | --- |
+| Slide one finger | Scroll |
+| Hold until the circle grows, then slide | Drag |
+| Hold until the circle grows, then let go | Right-click |
 
 ## If something goes wrong
 
