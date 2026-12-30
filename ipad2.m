@@ -31,10 +31,12 @@
 #define NAME "iPad 2"
 #define MAC "02:69:50:61:64:32" // identità del ricevitore, inventata ma fissa: macOS ricorda la disposizione
 #define ROUGH 0.35  // qualità JPEG mentre quasi tutto lo schermo si muove
+#define QUICK 0.2   // prima immagine di una pagina nuova: resta un attimo, e via Wi-Fi conta quanto pesa
 #define FINE 0.8    // qualità normale, e del ritocco appena il movimento si ferma
 // differenza per canale (su 255) da ignorare, dovuta alla compressione video di AirPlay
 #define MOVING 10 // in movimento: inseguire il rumore costerebbe il triplo dei dati
 #define STILL 0   // ritocco quando tutto si ferma: esatto, così a riposo il confronto salta righe intere
+#define SOFT 40   // nel secondo dopo un cambio di pagina: il video si ripulisce a più riprese, e ogni volta sembrerebbe tutto nuovo
 
 // --- API private di macOS: dispositivi iOS via USB ------------------------------------------
 typedef const void *AMDevice;
@@ -77,6 +79,12 @@ static void UseWifi(BOOL yes) {
     dispatch_async(dispatch_get_main_queue(), ^{ gChoice.selectedSegment = gWifi; });
 }
 
+static CGPoint Pointer(void) {
+    CGEventRef now = CGEventCreate(NULL);
+    CGPoint p = CGEventGetLocation(now);
+    CFRelease(now);
+    return p;
+}
 static double Now(void) {
     struct timespec t;
     clock_gettime(CLOCK_REALTIME, &t);
@@ -172,6 +180,8 @@ typedef struct { Box zones[ZONES]; int count; Box moved; int dy; } Delta; // dy 
 typedef struct { const uint8_t *px; size_t stride; } Pixels;
 
 static int Area(Box b) { return (b.x1 - b.x0) * (b.y1 - b.y0); }
+static int Covered(Delta d) { int sum = 0; for (int i = 0; i < d.count; i++) sum += Area(d.zones[i]); return sum; }
+static int Used(Delta d) { int sum = 0; for (int i = 0; i < d.count; i++) sum += d.zones[i].used; return sum; }
 static Box Join(Box a, Box b) { return (Box){MIN(a.x0, b.x0), MIN(a.y0, b.y0), MAX(a.x1, b.x1), MAX(a.y1, b.y1), a.used + b.used}; }
 
 static inline BOOL Same(const uint8_t *a, const uint8_t *b, int n, uint8_t tolerance) {
@@ -323,7 +333,9 @@ static Wireless *gNet; // c'è solo se il Wi-Fi è scelto o può servire
     int _w, _h;
     BOOL _whole;     // il prossimo invio è lo schermo intero
     CGRect _rough;   // zona consegnata in bassa qualità, da ritoccare
-    CFAbsoluteTime _lastBig, _lastFrame;
+    BOOL _turn;      // tocca al ritocco: mai due strisce di fila se c'è un fotogramma da guardare
+    CFAbsoluteTime _lastBig, _lastFrame, _net, _fresh; // _net: ultimo cambio netto di gran parte dello schermo; _fresh: idem, ma isolato, non un video
+    BOOL _dirty;     // dopo l'ultimo cambio di pagina si è lasciato indietro qualche ritocco del video
 }
 static void Nothing(void *c) {}
 static volatile float gGain = 1;
@@ -342,6 +354,8 @@ static void Running(void *c, bool on) {
 }
 static void Video(void *c, raop_ntp_t *n, video_decode_struct *v) {
     Screen *s = (__bridge Screen *)c;
+    static __thread BOOL quick; // thread di UxPlay: di suo ha una priorità normale, e con il Mac occupato aspetterebbe
+    if (!quick) quick = !pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
     s->_at = v->ntp_time_local / 1e9;
     [s decode:v->data length:v->data_len];
 }
@@ -465,6 +479,11 @@ static void Decoded(void *c, void *frame, OSStatus status, VTDecodeInfoFlags fla
     [gNet play:pcm frames:n at:at + gLater];
 }
 - (void)touched { _touch = Now(); }
+// Stai usando il mouse o la tastiera del Mac sullo schermo dell'iPad: vale come un tocco.
+- (BOOL)pointed {
+    return CGEventSourceSecondsSinceLastEventType(kCGEventSourceStateHIDSystemState, kCGAnyInputEventType) < 2 &&
+        CGRectContainsPoint(CGDisplayBounds([self display]), Pointer());
+}
 // Il fotogramma più recente fra quelli in fila la cui ora è passata; i più vecchi si saltano. Va rilasciato.
 - (CVPixelBufferRef)take:(double)until {
     CVPixelBufferRef image = NULL;
@@ -534,53 +553,151 @@ static void Decoded(void *c, void *frame, OSStatus status, VTDecodeInfoFlags fla
     [js appendString:@")"];
     return js;
 }
+- (void)model:(CVPixelBufferRef)frame delta:(Delta)d {
+    if (CVPixelBufferGetWidth(frame) != _w || CVPixelBufferGetHeight(frame) != _h) return;
+    CVPixelBufferLockBaseAddress(frame, kCVPixelBufferLock_ReadOnly);
+    Apply(_model, _w * 4, (Pixels){CVPixelBufferGetBaseAddress(frame), CVPixelBufferGetBytesPerRow(frame)}, d);
+    CVPixelBufferUnlockBaseAddress(frame, kCVPixelBufferLock_ReadOnly);
+}
 // nil se non cambia nulla per un secondo, o se la pagina ha gesti da consegnare.
 - (NSString *)nextUpdate:(NSMutableData *)blobs lead:(double)lead {
-    if (!CGRectIsNull(_rough) && CFAbsoluteTimeGetCurrent() - _lastBig > 0.2) {
-        CGRect r = _rough;
-        _rough = CGRectNull;
+    int w = _w, h = _h, screen = w * h;
+    BOOL waiting;
+    @synchronized(self) { waiting = _count > 0; }
+    // Il ritocco va a strisce: tutto insieme occuperebbe il Wi-Fi anche per mezzo secondo, e le novità dovrebbero aspettare.
+    if (!CGRectIsNull(_rough) && CFAbsoluteTimeGetCurrent() - _lastBig > 0.25 && (!waiting || _turn)) {
+        _turn = NO;
+        CGRect r, rest;
+        CGRectDivide(_rough, &r, &rest, MAX(1, (int)(screen / 8 / _rough.size.width / B)) * B, CGRectMinYEdge);
+        _rough = CGRectIsEmpty(rest) ? CGRectNull : rest;
         Delta d = {.count = 1, .zones = {{r.origin.x, r.origin.y, CGRectGetMaxX(r), CGRectGetMaxY(r)}}};
+        if (_shown) [self model:_shown delta:d]; // l'ultimo fotogramma è più pulito di quello mandato in fretta
         return [self update:d quality:FINE blobs:blobs];
     }
     double pause = _shown || !CGRectIsNull(_rough) ? 0.1 : 1, now = Now(), until = INFINITY;
-    if (gSpeaker && now - _voice < 0.6 && now - _touch > 2) {
+    if (gSpeaker && now - _voice < 0.6 && now - _touch > 2 && ![self pointed]) {
         until = now - gLater + lead; // lead: quanto ci mette un'immagine ad arrivare ed essere disegnata
         @synchronized(self) { if (_count) pause = MIN(pause, MAX(0, _line[0].at - until)); }
     }
     BOOL settle = dispatch_semaphore_wait(_ready, dispatch_time(DISPATCH_TIME_NOW, pause * NSEC_PER_SEC)) != 0;
     CVPixelBufferRef next = [self take:until + Now() - now];
+    _turn = YES;
     if (next) settle = NO;
     else if (settle && (pause < 0.1 || !_shown || CFAbsoluteTimeGetCurrent() - _lastFrame < 0.25)) return nil;
     CVPixelBufferRef frame = _shown;
     if (settle) _shown = NULL; // il ritocco si fa una volta sola
     else if (next) { CVPixelBufferRelease(_shown); frame = _shown = next; }
     else if (!_whole || !_lastFrame) return nil; // un gesto, un fotogramma che deve ancora aspettare, o lo schermo nuovo ancora vuoto
-    int w = _w, h = _h;
     Delta d = {.count = 1, .zones = {{0, 0, w, h}}};
+    BOOL later = settle; // differenze minime: se riguardano tanto schermo bastano le strisce
     if (frame && CVPixelBufferGetWidth(frame) == w && CVPixelBufferGetHeight(frame) == h) {
         if (!settle) _lastFrame = CFAbsoluteTimeGetCurrent();
         CVPixelBufferLockBaseAddress(frame, kCVPixelBufferLock_ReadOnly);
         Pixels cur = {CVPixelBufferGetBaseAddress(frame), CVPixelBufferGetBytesPerRow(frame)};
-        if (!_whole) d = Compare((Pixels){_model, w * 4}, cur, w, h, (Box){0, 0, w, h}, settle ? STILL : MOVING);
+        Pixels old = {_model, w * 4};
+        Box all = {0, 0, w, h};
+        if (!_whole) d = Compare(old, cur, w, h, all, settle ? STILL : MOVING);
+        BOOL young = _lastFrame - _fresh < 1;
+        if (settle) _dirty = NO;
+        if (!settle && !_whole && Covered(d) > (young ? screen / 16 : screen / 4)) {
+            Delta sharp = Compare(old, cur, w, h, all, SOFT);
+            BOOL net = Used(sharp) > screen / 8;
+            later = _dirty && !young && !net;
+            _dirty = young && !net;
+            if (_dirty) d = Used(sharp) * 8 < Covered(sharp) ? (Delta){.count = 0} : sharp; // solo ciò che è cambiato davvero, non blocchi sparsi: il resto lo portano le strisce
+            if (net && _lastFrame - _net > 0.2) _fresh = _lastFrame;
+            if (net) _net = _lastFrame;
+        }
         Apply(_model, w * 4, cur, d);
         CVPixelBufferUnlockBaseAddress(frame, kCVPixelBufferLock_ReadOnly);
     }
     if (settle) CVPixelBufferRelease(frame);
     _whole = NO;
     if (!d.count && !d.dy) return nil;
-    int area = 0;
-    for (int i = 0; i < d.count; i++) area += Area(d.zones[i]);
     double q = FINE;
-    if (area > w * h / 4) {
-        CFAbsoluteTime t = CFAbsoluteTimeGetCurrent();
-        if (t - _lastBig < 0.2) q = ROUGH;
-        _lastBig = t;
+    BOOL big = Covered(d) > screen / 4;
+    if (big && !later) { // prima di tutto in fretta; nitido appena si ferma
+        q = _fresh == _lastFrame ? QUICK : ROUGH;
+        _lastBig = CFAbsoluteTimeGetCurrent();
     }
-    if (q == ROUGH) for (int i = 0; i < d.count; i++)
+    if (big) for (int i = 0; i < d.count; i++)
         _rough = CGRectUnion(_rough, CGRectMake(d.zones[i].x0, d.zones[i].y0, d.zones[i].x1 - d.zones[i].x0, d.zones[i].y1 - d.zones[i].y0));
     if (d.dy && !CGRectIsNull(_rough)) // la parte sgranata può essersi spostata con lo scorrimento
         _rough = CGRectUnion(_rough, CGRectMake(d.moved.x0, d.moved.y0, d.moved.x1 - d.moved.x0, d.moved.y1 - d.moved.y0));
-    return [self update:d quality:q blobs:blobs];
+    return big && later && !d.dy ? nil : [self update:d quality:q blobs:blobs];
+}
+// Prova: pagina nuova, video che si ripulisce, un pulsante, uno scorrimento. Rifà ciò che fa l'iPad con ogni aggiornamento:
+// alla fine deve vedersi l'ultimo fotogramma, nitido come mandato intero, senza aver spedito la stessa pagina più volte.
+- (BOOL)check {
+    int w = _w, h = _h;
+    size_t row = w * 4;
+    NSMutableData *shown = [NSMutableData dataWithLength:row * h], *blobs = [NSMutableData data];
+    CGContextRef ipad = CGBitmapContextCreate(shown.mutableBytes, w, h, 8, row, _srgb, kCGImageAlphaNoneSkipFirst | kCGBitmapByteOrder32Little);
+    void (^draw)(NSData *, int, int) = ^(NSData *jpeg, int x, int y) {
+        CGImageSourceRef from = CGImageSourceCreateWithData((__bridge CFDataRef)jpeg, NULL);
+        CGImageRef i = CGImageSourceCreateImageAtIndex(from, 0, NULL);
+        CGContextDrawImage(ipad, CGRectMake(x, h - y - (int)CGImageGetHeight(i), CGImageGetWidth(i), CGImageGetHeight(i)), i);
+        CGImageRelease(i); CFRelease(from);
+    };
+    double (^off)(const uint8_t *) = ^(const uint8_t *now) { // scarto medio del blocco peggiore
+        double worst = 0;
+        for (int by = 0; by + B <= h; by += B) for (int bx = 0; bx + B <= w; bx += B) {
+            int sum = 0;
+            for (int y = by; y < by + B; y++) for (int x = bx * 4; x < (bx + B) * 4; x++) if (x % 4 < 3) sum += abs(now[y * row + x] - ((uint8_t *)shown.bytes)[y * row + x]);
+            worst = MAX(worst, sum / (3. * B * B));
+        }
+        return worst;
+    };
+    NSMutableData *page = [NSMutableData dataWithLength:row * h];
+    uint32_t *px = page.mutableBytes;
+    void (^text)(int, int) = ^(int from, int to) {
+        for (int y = from; y < to; y++) for (int x = 0; x < w; x++) px[y * w + x] = y % 16 < 11 && random() % 3 == 0 ? 0x303030 : 0xf4f4f4;
+    };
+    srandom(1);
+    text(0, h);
+    size_t sent = 0;
+    double start = Now();
+    for (int n = 0; n < 200; n++) { // 60 al secondo; gli ultimi 0,5 s macOS non manda niente
+        if (n == 12) { text(0, h); sent = 0; }
+        if (n == 30) for (int y = 320; y < 384; y++) for (int x = 400; x < 600; x++) px[y * w + x] = 0;
+        if (n > 90 && n < 105) { memmove(px, px + 24 * w, row * (h - 24)); text(h - 24, h); }
+        if (n == 90) {
+            size_t whole = [self jpeg:(Box){0, 0, w, h} quality:FINE].length;
+            printf("pagina nuova: spediti %zu KB, intera ne pesa %zu\n", sent >> 10, whole >> 10);
+            if (sent > 2 * whole) return NO;
+        }
+        CVPixelBufferRef frame = NULL;
+        if (n < 170) CVPixelBufferCreate(NULL, w, h, kCVPixelFormatType_32BGRA, NULL, &frame);
+        if (frame) {
+            CVPixelBufferLockBaseAddress(frame, 0);
+            uint8_t *to = CVPixelBufferGetBaseAddress(frame);
+            for (int y = 0; y < h; y++) memcpy(to + y * CVPixelBufferGetBytesPerRow(frame), px + y * w, row);
+            if (n > 12 && n < 45) for (int k = 0; k < 60000; k++) to[random() % h * CVPixelBufferGetBytesPerRow(frame) + random() % row] ^= n < 27 ? 24 : 6;
+            CVPixelBufferUnlockBaseAddress(frame, 0);
+            _at = Now();
+            Decoded((__bridge void *)self, NULL, 0, 0, frame, kCMTimeInvalid, kCMTimeInvalid);
+            CVPixelBufferRelease(frame);
+        }
+        do {
+            NSString *js = [self nextUpdate:blobs lead:0];
+            int x, y, wide, high, dy, used = 0;
+            const char *c = js.UTF8String;
+            if (js && sscanf(c, "U([%d,%d,%d,%d,%d]%n", &x, &y, &wide, &high, &dy, &used) == 5) {
+                if (dy) Apply(shown.mutableBytes, row, (Pixels){NULL, 0}, (Delta){.moved = {x, y, x + wide, y + high}, .dy = dy});
+                size_t at, length;
+                for (c += used; sscanf(c, ",%d,%d,[%zu,%zu]%n", &x, &y, &at, &length, &used) == 4; c += used) draw([blobs subdataWithRange:NSMakeRange(at, length)], x, y);
+            }
+            sent += blobs.length;
+            blobs.length = 0;
+        } while (Now() - start < (n + 1) / 60.);
+    }
+    double got = off(page.bytes);
+    memcpy(_model, page.bytes, row * h);
+    draw([self jpeg:(Box){0, 0, w, h} quality:FINE], 0, 0);
+    double best = off(page.bytes);
+    CGContextRelease(ipad);
+    printf("immagine finale: scarto %.1f, mandandola intera %.1f\n", got, best);
+    return got < best + 1;
 }
 // Va chiamato: finché il ricevitore è acceso tiene in vita l'oggetto.
 - (void)close {
@@ -971,12 +1088,6 @@ static void ThreeFingers(int way) {
     if (notify) notify(CFSTR("com.apple.expose.awake"), 0);
     else [NSWorkspace.sharedWorkspace openURL:[NSURL fileURLWithPath:@"/System/Applications/Mission Control.app"]];
 }
-static CGPoint Pointer(void) {
-    CGEventRef now = CGEventCreate(NULL);
-    CGPoint p = CGEventGetLocation(now);
-    CFRelease(now);
-    return p;
-}
 static void Touch(const char *gesture, CGPoint origin) {
     static CGPoint home, last, put = {-1e6, -1e6}; // home: dove stava il puntatore, ci torna a fine gesto. put: dove l'abbiamo messo noi
     static BOOL active;
@@ -1056,6 +1167,7 @@ static void Touch(const char *gesture, CGPoint origin) {
 - (BOOL)attach { return NO; }
 - (BOOL)run:(NSString *)js { return NO; } // esegue js nella pagina, insieme alle immagini in blobs
 - (BOOL)wait { return [self run:@""]; }   // aspetta che l'iPad si faccia vivo
+- (BOOL)idle { return [self run:@""]; }   // niente da mandare: raccoglie i gesti
 @end
 
 // --- Web Inspector di Safari via USB ---
@@ -1069,7 +1181,8 @@ static void Touch(const char *gesture, CGPoint origin) {
     int _nextID;
     dispatch_semaphore_t _reply, _ended;
     NSDictionary *_answer;
-    BOOL _dead;
+    volatile BOOL _dead, _called; // _called: la pagina ha gesti da consegnare
+    double _asked;
 }
 - (instancetype)initWithConnection:(void *)c {
     self = [super init];
@@ -1158,7 +1271,7 @@ static void Touch(const char *gesture, CGPoint origin) {
         if (![sel isEqual:@"_rpc_applicationSentData:"]) continue;
         NSDictionary *r = [NSJSONSerialization JSONObjectWithData:a[@"WIRMessageDataKey"] options:0 error:nil];
         if (r[@"id"]) { _answer = r; dispatch_semaphore_signal(_reply); }
-        else if ([r[@"method"] hasPrefix:@"Console."]) [gScreen wake];
+        else if ([r[@"method"] hasPrefix:@"Console."]) { _called = YES; [gScreen wake]; }
     }
     _dead = YES;
     dispatch_semaphore_signal(_reply);
@@ -1185,7 +1298,11 @@ static void Touch(const char *gesture, CGPoint origin) {
 - (NSDictionary *)target {
     return @{@"WIRApplicationIdentifierKey" : _app, @"WIRPageIdentifierKey" : _page, @"WIRSenderKey" : _sender};
 }
+// macOS manda 60 fotogrammi al secondo anche se non cambia nulla: un viaggio per ognuno terrebbe occupato l'iPad.
+- (BOOL)idle { return _called || Now() - _asked > 0.25 ? [self run:@""] : !_dead; }
 - (BOOL)run:(NSString *)js {
+    _called = NO;
+    _asked = Now();
     NSDictionary *r = [self call:@"Runtime.evaluate" params:@{@"expression" : [js stringByAppendingString:@";R()"], @"returnByValue" : @YES}];
     return [self heard:r[@"result"][@"result"][@"value"]];
 }
@@ -1221,7 +1338,7 @@ static void Touch(const char *gesture, CGPoint origin) {
     unsigned _images;
     NSMutableData *_sound; // μ-law stereo in attesa di partire
     double _soundAt;       // quando va suonato il suo primo campione
-    CFAbsoluteTime _heard, _said;
+    CFAbsoluteTime _heard, _said, _busy; // _busy: ultimo gesto o ultima immagine non minuscola
 }
 - (instancetype)init {
     self = [super init];
@@ -1246,7 +1363,7 @@ static void Touch(const char *gesture, CGPoint origin) {
     nw_listener_start(_listener);
     dispatch_semaphore_wait(open, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC));
     _beat = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, _queue);
-    dispatch_source_set_timer(_beat, DISPATCH_TIME_NOW, NSEC_PER_SEC, NSEC_PER_SEC / 10);
+    dispatch_source_set_timer(_beat, DISPATCH_TIME_NOW, NSEC_PER_SEC / 20 * 3, NSEC_PER_SEC / 50);
     dispatch_source_set_event_handler(_beat, ^{ [weak beat]; });
     dispatch_resume(_beat);
     return self;
@@ -1337,7 +1454,7 @@ static void Touch(const char *gesture, CGPoint origin) {
     if (!s) return NO;
     [_in addObject:s];
     dispatch_semaphore_signal(_any);
-    if ([s containsString:@";"]) [gScreen wake]; // c'è un gesto: subito
+    if ([s containsString:@";"]) { _busy = _heard; [gScreen wake]; } // c'è un gesto: subito
     return YES;
 }
 - (void)push:(NSData *)d to:(Peer *)p {
@@ -1362,11 +1479,12 @@ static void Touch(const char *gesture, CGPoint origin) {
     [self push:out to:p];
     _said = CFAbsoluteTimeGetCurrent();
 }
-// Un messaggio al secondo anche a riposo: se per 5 secondi non risponde, l'iPad non c'è più.
+// Un messaggio al secondo anche a riposo: se per 5 secondi non risponde, l'iPad non c'è più. Mentre lo usi 6 al secondo:
+// dopo un quarto di secondo di silenzio la radio dell'iPad si assopisce, e l'immagine dopo tarderebbe di 100 ms.
 - (void)beat {
     CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
     if (_peer && now - _heard > 5) nw_connection_cancel(_peer->c);
-    else if (_peer && now - _said > 0.9) [self say:@"" blobs:nil to:_peer];
+    else if (_peer && now - _said > (now - _busy < 5 ? 0.13 : 0.9)) [self say:@"" blobs:nil to:_peer];
 }
 - (BOOL)ready {
     __block BOOL yes;
@@ -1404,10 +1522,12 @@ static void Touch(const char *gesture, CGPoint origin) {
 // Le immagini non aspettano risposta: a frenare ci pensa chi conta quante ne ha disegnate. Tutto il resto sì.
 - (BOOL)run:(NSString *)js {
     __block uint64_t mine = 0;
-    BOOL image = _blobs.length > 0;
+    size_t weight = _blobs.length;
+    BOOL image = weight > 0;
     if (js.length) dispatch_sync(_queue, ^{
         if (!self->_peer || self->_peer != self->_used) return;
         [self say:js blobs:self->_blobs to:self->_peer];
+        if (weight > 1 << 13) self->_busy = self->_said; // un orologio che cambia non conta
         mine = self->_peer->sent;
     });
     _blobs.length = 0;
@@ -1685,8 +1805,9 @@ static BOOL Mirror(AMDevice device, Link *web) {
         NSString *js = [gScreen nextUpdate:web.blobs lead:web.lead];
         CFAbsoluteTime t1 = CFAbsoluteTimeGetCurrent();
         if (js) { sent++; updates++; bytes += web.blobs.length ?: js.length * 3 / 4; }
-        up = [web run:js ?: @""];
-        while (up && (int)(sent - web.drawn) > 1) up = [web wait]; // aspetta l'iPad: meglio saltare che accumulare ritardo
+        BOOL heavy = web.blobs.length > 1 << 16; // via Wi-Fi: meglio aspettare che sia arrivata e mandare poi la più recente
+        up = js ? [web run:js] : [web idle];
+        while (up && (int)(sent - web.drawn) > !heavy) up = [web wait]; // aspetta l'iPad: meglio saltare che accumulare ritardo
         CFAbsoluteTime t = CFAbsoluteTimeGetCurrent();
         if (js) ipad += t - t1;
         if (getenv("IPAD2_LOG") && t - t0 > 2) {
@@ -1733,6 +1854,7 @@ static void DeviceChanged(struct AMNote *n, void *ctx) {
 }
 
 static void Loop(void) {
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
     for (int i = 0; i < 20 && !gDevice && !gQuit; i++) usleep(100000); // se è già attaccato si trova subito: niente avviso inutile
     for (; !gQuit; sleep(gWifi && gNet.ready ? 0 : 1)) @autoreleasepool {
         if (gScreen && CFAbsoluteTimeGetCurrent() - gSeen > (gWifi ? 30 : 10)) { HideHome(); [gScreen close]; gScreen = nil; } // le finestre tornano sul Mac
@@ -1892,8 +2014,9 @@ static int Check(void) {
     if (!CheckCompare()) return 1;
     Screen *s = [[Screen alloc] initWithWidth:1024 height:748];
     printf("ricevitore AirPlay: %s\n", s ? "OK" : "FALLITO");
+    BOOL ok = [s check];
     [s close];
-    return !s;
+    return !ok;
 }
 
 // Dall'altra parte c'è prove/wifi.js, con il codice vero della pagina: ogni messaggio deve arrivare intero e nell'ordine.
