@@ -58,9 +58,17 @@ Close the Mac window to stop. The display goes away and the iPad goes to sleep.
 
 The iPad shows its home screen. The small tab on its right edge has two buttons: **Home** and **Keyboard**. Drag the tab up or down if it's in the way.
 
+At the top of the home screen:
+
+- **Add app** puts another app on the home screen. Touch and hold an app to remove it.
+- **Open windows** lists what's already open on the Mac. Tap one to bring it to the iPad.
+- **Second monitor** gives you the plain desktop, just like on the cable. Windows you brought over go back to their place.
+
+More options:
+
 - **Sound on Wi-Fi** chooses where sound plays. For the iPad, tap its screen once to start it. If you hear nothing, check the iPad's side switch.
 - **Switch to Wi-Fi when unplugged** does step 2 for you every time.
-- Turn the iPad to use it upright. The display takes about 10 seconds to follow.
+- Turn the iPad to use it upright. The display takes about 4 seconds to follow, and the last picture stays up meanwhile.
 
 Good to know:
 
