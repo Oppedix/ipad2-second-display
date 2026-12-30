@@ -718,6 +718,7 @@ static void ConnectDisplay(void) {
 
 // --- Schermata iniziale: via Wi-Fi l'iPad mostra poche app grandi; quella scelta lo riempie --------------------------
 static NSPanel *gHome;
+static volatile BOOL gBack;     // va mostrata appena c'è lo schermo dell'iPad
 static pid_t gFront;            // app aperta da qui
 static id gWindow;              // la sua finestra, se l'hai scelta fra quelle già aperte
 static NSArray *gOpen;          // finestre fra cui scegliere: [app, finestra o NSNull, titolo]
@@ -761,6 +762,7 @@ static void ShowPanel(NSArray *commands, NSArray<NSButton *> *tiles, NSString *h
         gHome.level = NSFloatingWindowLevel;
         gHome.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorStationary;
         gHome.hidesOnDeactivate = NO;
+        gHome.animationBehavior = NSWindowAnimationBehaviorNone;
         gHome.releasedWhenClosed = NO;
         gHome.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
         gHome.backgroundColor = [NSColor colorWithWhite:0.11 alpha:1];
@@ -810,6 +812,13 @@ static void ShowHome(void) {
     }
     ShowPanel(@[@[L(@"Aggiungi app", @"Add app"), @"plus", @"addTile:"], @[L(@"Finestre aperte", @"Open windows"), @"macwindow.on.rectangle", @"listOpen:"],
         @[L(@"Secondo monitor", @"Second monitor"), @"display", @"monitorOnly:"]], tiles, L(@"Tieni premuta un'app per toglierla.", @"Touch and hold an app to remove it."));
+}
+// Da chiamare quando lo schermo dell'iPad se ne va, o macOS la sposterebbe su quello del Mac.
+static void HideHome(void) {
+    dispatch_sync(dispatch_get_main_queue(), ^{
+        gBack = gBack || gHome.visible;
+        [gHome orderOut:nil];
+    });
 }
 static void ShowOpen(void) {
     NSMutableArray *tiles = [NSMutableArray array];
@@ -900,7 +909,7 @@ static void Fill(double seconds) {
     }
 }
 static void PutBack(void) {
-    dispatch_async(dispatch_get_main_queue(), ^{ [gHome orderOut:nil]; });
+    dispatch_async(dispatch_get_main_queue(), ^{ [gHome orderOut:nil]; gBack = NO; });
     dispatch_async(Desk(), ^{
         for (NSArray *m in gMoved) {
             SetFrame((__bridge AXUIElementRef)m[0], [m[1] rectValue]);
@@ -1456,17 +1465,22 @@ static NSString *const kPage =
     @"var old=window.C&&C.canvas;document.body.innerHTML='<canvas></canvas><canvas></canvas>';document.body.style.cssText='margin:0;background:#000;overflow:hidden';"
      "var cs=document.getElementsByTagName('canvas');for(var k=0;k<2;k++)cs[k].style.cssText='position:absolute;left:0;top:0;-webkit-transform:translateZ(0);z-index:'+(1-k);"
      "window.C=cs[0].getContext('2d');window.Y=cs[1].getContext('2d');"
+     // Girando l'iPad, iOS 9 può lasciare la pagina ingrandita: innerWidth e innerHeight allora mentono, queste due no. flat()
+     // toglie l'ingrandimento; il testo deve cambiare ogni volta, o iOS non lo rilegge.
+     "function vw(){return document.documentElement.clientWidth}function vh(){return document.documentElement.clientHeight}"
+     "var flip=0,flatAt=0;function flat(now){if(!now&&(innerWidth==vw()||Date.now()-flatAt<500))return;flatAt=Date.now();var m=document.querySelector('meta[name=viewport]');"
+     "if(m)m.content='width=device-width,initial-scale=1,minimum-scale=1,maximum-scale=1,user-scalable=no'+((flip^=1)?',shrink-to-fit=no':'')}flat(1);"
      // Se l'iPad è stato girato, l'ultima immagine resta in vista, adattata, finché non arriva la prima nella forma nuova.
-     "window.size=function(){var w=cs[0].width=cs[1].width=innerWidth,h=cs[0].height=cs[1].height=innerHeight;"
+     "window.size=function(){var w=cs[0].width=cs[1].width=vw(),h=cs[0].height=cs[1].height=vh();"
      "if(old){var q=Math.min(w/old.width,h/old.height),a=old.width*q,b=old.height*q;C.drawImage(old,(w-a)/2,(h-b)/2,a,b);old=0}};"
      // Via Wi-Fi, sul bordo destro: schermata iniziale e tastiera. iOS apre la tastiera solo da un tocco diretto, quindi il
      // pulsante sta qui. K tiene sempre "xx": da come cambia si capisce cosa hai scritto o cancellato.
-     "function bar(){var b=document.createElement('div');b.style.cssText='position:absolute;right:0;top:'+(innerHeight/2-54)+'px;width:48px;height:108px;background:rgba(35,35,40,.6);border-radius:14px 0 0 14px;z-index:9;-webkit-transform:translateZ(0)';"
+     "function bar(){var b=document.createElement('div');b.style.cssText='position:absolute;right:0;top:'+(vh()/2-54)+'px;width:48px;height:108px;background:rgba(35,35,40,.6);border-radius:14px 0 0 14px;z-index:9;-webkit-transform:translateZ(0)';"
      "b.innerHTML='<svg width=48 height=54 fill=none stroke=#fff stroke-width=2><path d=M13,28L24,18L35,28M16,26V38H32V26 /></svg><svg width=48 height=54 fill=none stroke=#fff stroke-width=2><path d=M11,17H37V35H11ZM15,22H17M20,22H22M25,22H27M30,22H33M15,26H17M20,26H22M25,26H27M30,26H33M18,31H30 /></svg>';"
      "K=document.createElement('textarea');K.value='xx';K.setAttribute('autocapitalize','off');K.setAttribute('autocorrect','off');K.setAttribute('spellcheck','false');"
      "K.style.cssText='position:absolute;left:0;top:0;width:1px;height:1px;padding:0;border:0;opacity:0;font-size:16px';document.body.appendChild(K);document.body.appendChild(b);var y=0,moved=0;"
      "b.ontouchstart=function(e){e.preventDefault();e.stopPropagation();y=e.touches[0].pageY;moved=0};"
-     "b.ontouchmove=function(e){e.preventDefault();e.stopPropagation();var d=e.touches[0].pageY-y;if(!moved&&Math.abs(d)<12)return;moved=1;y+=d;b.style.top=Math.max(0,Math.min(innerHeight-108,parseFloat(b.style.top)+d))+'px'};"
+     "b.ontouchmove=function(e){e.preventDefault();e.stopPropagation();var d=e.touches[0].pageY-y;if(!moved&&Math.abs(d)<12)return;moved=1;y+=d;b.style.top=Math.max(0,Math.min(vh()-108,parseFloat(b.style.top)+d))+'px'};"
      "b.ontouchend=function(e){e.preventDefault();e.stopPropagation();sound();if(moved)return;if(y-parseFloat(b.style.top)<54)add('h',0,0);else if(W.kb)K.blur();else K.focus()};"
      "K.oninput=function(){var v=K.value,n=0;while(n<2&&v[n]=='x')n++;for(var j=n;j<2;j++)add('t',8,0);for(j=n;j<v.length;j++){var c=v.charCodeAt(j);"
      "if(c>=55296&&c<56320)c=(c-55296)*1024+v.charCodeAt(++j)-56320+65536;add('t',c==10?13:c,0)}K.value='xx';K.setSelectionRange(2,2)};"
@@ -1500,7 +1514,7 @@ static NSString *const kPage =
      "if(g=='w'){if(!t.on)swipe(12);if(!t.on)add('e',0,0)}" // un colpetto corto, o un dito alzato prima degli altri
      "if(g=='s'&&t.on){if(Math.abs(v.x)+Math.abs(v.y)<.15)add('e',0,0);else roll=setInterval(function(){add('i',x,y,v.x*16,v.y*16);v.x*=.955;v.y*=.955;"
      "if(Math.abs(v.x)+Math.abs(v.y)<.03)stop()},16)}t=null};"
-     "window.R=function(){var c=window.W&&W.kb&&C.canvas;return(c?c.width+'x'+c.height:innerWidth+'x'+innerHeight)+'x'+D+E.splice(0).map(function(e){return';'+e[0]+','+e.slice(1).map(function(n){return n.toFixed(3)})}).join('')};"
+     "window.R=function(){flat();var c=window.W&&W.kb&&C.canvas;return(c?c.width+'x'+c.height:vw()+'x'+vh())+'x'+D+E.splice(0).map(function(e){return';'+e[0]+','+e.slice(1).map(function(n){return n.toFixed(3)})}).join('')};"
      // U(spostamento, x, y, jpeg, ...): un aggiornamento. Si disegna tutto insieme quando le sue immagini sono pronte, in
      // ordine (Q). D = aggiornamenti disegnati. L'iPad ha 512 MB: le immagini si riusano (P) e passano da Blob revocati,
      // perché con gli URL data: la memoria finisce in due minuti. Uno spostamento si compone sul canvas nascosto Y, che poi
@@ -1588,7 +1602,7 @@ static BOOL Mirror(AMDevice device, Link *web) {
     if (!over) sleep(1); // Safari assesta la dimensione visibile dopo aver letto il viewport
     if (![web run:@"size()"] || !web.width) return NO;
     unsigned w = web.width, h = web.height;
-    if (gScreen && ![gScreen fits:w height:h]) [gScreen turnTo:w height:h];
+    if (gScreen && ![gScreen fits:w height:h]) { HideHome(); [gScreen turnTo:w height:h]; }
     if (!gScreen) {
         gScreen = [[Screen alloc] initWithWidth:w height:h];
         if (!gScreen) {
@@ -1636,7 +1650,7 @@ static BOOL Mirror(AMDevice device, Link *web) {
         } else if (!over && gNet) { [gNet close]; gNet = nil; invited = 0; }
         if (gWifi) trouble = nil;
         if (!gScreen.running) {
-            if (was) { was = NO; up = [web run:kBlank]; tries = 0; } // niente immagine congelata
+            if (was) { was = NO; HideHome(); up = [web run:kBlank]; tries = 0; } // niente immagine congelata
             if (Locked()) {
                 Status(@"moon.fill", NSColor.secondaryLabelColor, L(@"In pausa", @"Paused"),
                     L(@"Riprende da solo quando sblocchi il Mac.", @"It resumes when you unlock the Mac."), nil, NULL);
@@ -1656,7 +1670,8 @@ static BOOL Mirror(AMDevice device, Link *web) {
             continue;
         }
         was = YES;
-        if (over && !greeted) { greeted = YES; dispatch_async(dispatch_get_main_queue(), ^{ ShowHome(); }); }
+        if (over && !greeted) greeted = gBack = YES;
+        if (over && gBack) dispatch_async(dispatch_get_main_queue(), ^{ if (gBack) ShowHome(); gBack = gBack && !gHome.visible; });
         if (over && gSound != gSpeaker) {
             UseSpeaker(gSound);
             up = [web run:[NSString stringWithFormat:@"W.snd=%d", gSound]];
@@ -1720,7 +1735,7 @@ static void DeviceChanged(struct AMNote *n, void *ctx) {
 static void Loop(void) {
     for (int i = 0; i < 20 && !gDevice && !gQuit; i++) usleep(100000); // se è già attaccato si trova subito: niente avviso inutile
     for (; !gQuit; sleep(gWifi && gNet.ready ? 0 : 1)) @autoreleasepool {
-        if (gScreen && CFAbsoluteTimeGetCurrent() - gSeen > (gWifi ? 30 : 10)) { [gScreen close]; gScreen = nil; } // le finestre tornano sul Mac
+        if (gScreen && CFAbsoluteTimeGetCurrent() - gSeen > (gWifi ? 30 : 10)) { HideHome(); [gScreen close]; gScreen = nil; } // le finestre tornano sul Mac
         if (gWifi && gNet.ready) { while (Mirror(NULL, gNet)) {} continue; }
         if (!gWifi && !gAuto && gNet) { [gNet close]; gNet = nil; } // nessuna porta aperta se non serve
         AMDevice d = gDevice;

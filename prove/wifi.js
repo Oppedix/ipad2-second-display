@@ -4,7 +4,7 @@ const fs=require('fs'),vm=require('vm'),{spawn}=require('child_process');
 const src=fs.readFileSync(__dirname+'/../ipad2.m','utf8'),blk=src.slice(src.indexOf('NSString *const kPage ='),src.indexOf('static NSString *const kBlank'));
 const page=blk.split('\n').slice(1).map(l=>l.match(/^\s*@?"(.*)";?\s*(\/\/.*)?$/)).filter(Boolean).map(m=>m[1].replace(/\\"/g,'"').replace(/\\\\/g,'\\')).join('');
 const cv=()=>({style:{},getContext:()=>({drawImage(){},canvas:{style:{}}})}),cs=[cv(),cv()];
-Object.assign(globalThis,{window:globalThis,innerWidth:1024,innerHeight:748,document:{body:{style:{}},getElementsByTagName:()=>cs}});
+Object.assign(globalThis,{window:globalThis,innerWidth:1024,innerHeight:748,document:{body:{style:{}},getElementsByTagName:()=>cs,documentElement:{clientWidth:1024,clientHeight:748},querySelector:()=>null}});
 crypto.webkitSubtle=crypto.subtle;
 const Real=WebSocket;let mangle=null,last=null;
 globalThis.WebSocket=class extends Real{constructor(u){super(u);last=this;this.shut=new Promise(r=>this.addEventListener('close',()=>r(true)))}send(b){mangle?mangle(this,b,x=>super.send(x)):super.send(b)}};
