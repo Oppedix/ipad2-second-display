@@ -2,7 +2,7 @@
 
 Turn an old iPad 2 into a real extra monitor for your Mac, over its USB cable or your Wi-Fi. No jailbreak, nothing to buy, and no app to install on the iPad.
 
-![The Mac window in three states: connect the iPad, tap “Mac” on the iPad, connected](docs/window.png)
+![The Mac window in three states: connect the iPad, tap “Mac” on the iPad, connected over Wi-Fi](docs/window.png)
 
 - **A real display.** macOS sees an extra monitor: drag windows onto it, arrange it in System Settings, give it its own wallpaper.
 - **Touch works.** Tap, drag, scroll and swipe between desktops from the iPad.
