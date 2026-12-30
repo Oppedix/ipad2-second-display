@@ -11,10 +11,15 @@
 // Una volta sola, sul Mac: Accessibilità, per il tocco e per collegare lo schermo da soli.
 // Build: make install     Prova: make check
 #import <AppKit/AppKit.h>
+#import <CommonCrypto/CommonCrypto.h>
 #import <CoreAudio/CoreAudio.h>
 #import <ImageIO/ImageIO.h>
+#import <Network/Network.h>
 #import <VideoToolbox/VideoToolbox.h>
+#import <arpa/inet.h>
 #import <dlfcn.h>
+#import <ifaddrs.h>
+#import <net/if.h>
 #import <pthread/qos.h>
 #import <sys/socket.h>
 #import "raop.h"
@@ -58,7 +63,14 @@ static BOOL gItalian;
 static NSImageView *gState, *gCable[2];
 static NSTextField *gTitle, *gHint;
 static NSButton *gButton;
+static NSSegmentedControl *gChoice;
 static volatile BOOL gQuit;
+static volatile BOOL gWifi, gAuto; // si disegna via Wi-Fi; si passa da soli al Wi-Fi quando il cavo si stacca
+
+static void UseWifi(BOOL yes) {
+    gWifi = yes;
+    dispatch_async(dispatch_get_main_queue(), ^{ gChoice.selectedSegment = gWifi; });
+}
 
 static NSImage *Symbol(NSString *name, double size, NSFontWeight weight) {
     return [[NSImage imageWithSystemSymbolName:name accessibilityDescription:nil]
@@ -66,12 +78,14 @@ static NSImage *Symbol(NSString *name, double size, NSFontWeight weight) {
 }
 static void Status(NSString *symbol, NSColor *color, NSString *title, NSString *hint, NSString *button, SEL action) {
     static NSString *last;
-    if ([title isEqual:last]) return;
-    last = title;
+    NSString *now = [title stringByAppendingString:hint];
+    if ([now isEqual:last]) return;
+    last = now;
     fprintf(stderr, "%s\n", title.UTF8String);
     dispatch_async(dispatch_get_main_queue(), ^{
         [gState setSymbolImage:Symbol(symbol, 24, NSFontWeightSemibold) withContentTransition:[NSSymbolReplaceContentTransition transition]];
         gState.contentTintColor = gCable[0].contentTintColor = gCable[1].contentTintColor = color;
+        for (int i = 0; i < 2; i++) gCable[i].image = Symbol(gWifi ? @"wave.3.right" : @"ellipsis", 17, NSFontWeightBold);
         gTitle.stringValue = title;
         gHint.stringValue = hint;
         gButton.hidden = !button;
@@ -104,12 +118,20 @@ static NSWindow *StatusWindow(void) {
     gButton = [NSButton buttonWithTitle:@"" target:NSApp.delegate action:NULL];
     gButton.controlSize = NSControlSizeLarge;
     gButton.hidden = YES;
+    gChoice = [NSSegmentedControl segmentedControlWithLabels:@[L(@"Cavo", @"Cable"), @"Wi-Fi"]
+        trackingMode:NSSegmentSwitchTrackingSelectOne target:NSApp.delegate action:@selector(chooseLink:)];
+    gChoice.selectedSegment = 0;
+    gChoice.accessibilityLabel = L(@"Collegamento", @"Connection");
+    NSButton *automatic = [NSButton checkboxWithTitle:L(@"Passa al Wi-Fi quando stacco il cavo", @"Switch to Wi-Fi when unplugged") target:NSApp.delegate action:@selector(chooseAuto:)];
+    automatic.state = gAuto;
 
-    NSStackView *all = [NSStackView stackViewWithViews:@[link, gTitle, gHint, gButton]];
+    NSStackView *all = [NSStackView stackViewWithViews:@[link, gTitle, gHint, gButton, gChoice, automatic]];
     all.orientation = NSUserInterfaceLayoutOrientationVertical;
     all.spacing = 5;
     [all setCustomSpacing:18 afterView:link];
     [all setCustomSpacing:16 afterView:gHint];
+    [all setCustomSpacing:20 afterView:gButton];
+    [all setCustomSpacing:10 afterView:gChoice];
     all.edgeInsets = NSEdgeInsetsMake(44, 24, 28, 24);
     [all.widthAnchor constraintEqualToConstant:340].active = YES;
 
@@ -385,22 +407,25 @@ static void Decoded(void *c, void *frame, OSStatus status, VTDecodeInfoFlags fla
     return jpeg;
 }
 // JavaScript che aggiorna la pagina: eventuale spostamento (dy) e poi le zone nuove, tutto in un colpo solo.
-- (NSString *)update:(Delta)d quality:(double)q {
+- (NSString *)update:(Delta)d quality:(double)q blobs:(NSMutableData *)blobs {
     NSMutableString *js = [NSMutableString stringWithFormat:@"U([%d,%d,%d,%d,%d]", d.moved.x0, d.moved.y0, d.moved.x1 - d.moved.x0, d.moved.y1 - d.moved.y0, d.dy];
     for (int i = 0; i < d.count; i++) {
         Box z = d.zones[i];
-        [js appendFormat:@",%d,%d,'%@'", z.x0, z.y0, [[self jpeg:z quality:q] base64EncodedStringWithOptions:0]];
+        NSData *jpeg = [self jpeg:z quality:q];
+        if (blobs) [js appendFormat:@",%d,%d,[%lu,%lu]", z.x0, z.y0, blobs.length, jpeg.length];
+        else [js appendFormat:@",%d,%d,'%@'", z.x0, z.y0, [jpeg base64EncodedStringWithOptions:0]];
+        [blobs appendData:jpeg];
     }
     [js appendString:@")"];
     return js;
 }
 // nil se non cambia nulla per un secondo, o se la pagina ha gesti da consegnare.
-- (NSString *)nextUpdate {
+- (NSString *)nextUpdate:(NSMutableData *)blobs {
     if (!CGRectIsNull(_rough) && CFAbsoluteTimeGetCurrent() - _lastBig > 0.2) {
         CGRect r = _rough;
         _rough = CGRectNull;
         Delta d = {.count = 1, .zones = {{r.origin.x, r.origin.y, CGRectGetMaxX(r), CGRectGetMaxY(r)}}};
-        return [self update:d quality:FINE];
+        return [self update:d quality:FINE blobs:blobs];
     }
     BOOL settle = dispatch_semaphore_wait(_ready, dispatch_time(DISPATCH_TIME_NOW, (_shown || !CGRectIsNull(_rough) ? 100 : 1000) * NSEC_PER_MSEC)) != 0;
     if (settle && (!_shown || CFAbsoluteTimeGetCurrent() - _lastFrame < 0.25)) return nil;
@@ -435,7 +460,7 @@ static void Decoded(void *c, void *frame, OSStatus status, VTDecodeInfoFlags fla
         _rough = CGRectUnion(_rough, CGRectMake(d.zones[i].x0, d.zones[i].y0, d.zones[i].x1 - d.zones[i].x0, d.zones[i].y1 - d.zones[i].y0));
     if (d.dy && !CGRectIsNull(_rough)) // la parte sgranata può essersi spostata con lo scorrimento
         _rough = CGRectUnion(_rough, CGRectMake(d.moved.x0, d.moved.y0, d.moved.x1 - d.moved.x0, d.moved.y1 - d.moved.y0));
-    return [self update:d quality:q];
+    return [self update:d quality:q blobs:blobs];
 }
 // Va chiamato: finché il ricevitore è acceso tiene in vita l'oggetto.
 - (void)close {
@@ -650,9 +675,31 @@ static void Touch(const char *gesture, CGPoint origin) {
     }
 }
 
-// --- Web Inspector di Safari via USB --------------------------------------------------------
-@interface Inspector : NSObject
+// --- Collegamento con la pagina dell'iPad: cavo (Inspector) o Wi-Fi (Wireless) ---------------
+@interface Link : NSObject {
+@protected
+    unsigned _width, _height, _drawn;
+    NSMutableData *_blobs;
+}
 @property(readonly) unsigned width, height, drawn;
+@property(readonly) NSMutableData *blobs; // immagini da spedire accanto al JavaScript; nil se viaggia solo testo
+@end
+@implementation Link
+// Risposta di R(): dimensione visibile, aggiornamenti disegnati e gesti fatti sullo schermo.
+- (BOOL)heard:(NSString *)value {
+    if (![value isKindOfClass:NSString.class] ||
+        sscanf(value.UTF8String, "%ux%ux%u", &_width, &_height, &_drawn) != 3) return NO; // caduta, o pagina ricaricata
+    NSArray *parts = [value componentsSeparatedByString:@";"];
+    for (NSUInteger i = 1; i < parts.count; i++) if (gScreen.running) Touch([parts[i] UTF8String], [gScreen origin]); // non quelli fatti prima del collegamento
+    return YES;
+}
+- (BOOL)attach { return NO; }
+- (BOOL)run:(NSString *)js { return NO; } // esegue js nella pagina, insieme alle immagini in blobs
+- (BOOL)wait { return [self run:@""]; }   // aspetta che l'iPad si faccia vivo
+@end
+
+// --- Web Inspector di Safari via USB ---
+@interface Inspector : Link
 @end
 @implementation Inspector {
     void *_c;
@@ -777,15 +824,224 @@ static void Touch(const char *gesture, CGPoint origin) {
 - (NSDictionary *)target {
     return @{@"WIRApplicationIdentifierKey" : _app, @"WIRPageIdentifierKey" : _page, @"WIRSenderKey" : _sender};
 }
-// Esegue js nella pagina; ogni risposta riporta dimensione visibile, zone disegnate e gesti fatti sullo schermo.
 - (BOOL)run:(NSString *)js {
     NSDictionary *r = [self call:@"Runtime.evaluate" params:@{@"expression" : [js stringByAppendingString:@";R()"], @"returnByValue" : @YES}];
-    id value = r[@"result"][@"result"][@"value"];
-    if (![value isKindOfClass:NSString.class] ||
-        sscanf([value UTF8String], "%ux%ux%u", &_width, &_height, &_drawn) != 3) return NO; // caduta, o pagina ricaricata
-    NSArray *parts = [value componentsSeparatedByString:@";"];
-    for (NSUInteger i = 1; i < parts.count; i++) if (gScreen.running) Touch([parts[i] UTF8String], [gScreen origin]); // non quelli fatti prima del collegamento
+    return [self heard:r[@"result"][@"result"][@"value"]];
+}
+@end
+
+// --- Wi-Fi: la pagina apre un WebSocket verso il Mac ---
+// Via Wi-Fi iOS 9 non lascia usare il Web Inspector. Il cavo però consegna alla pagina due chiavi casuali, nuove ogni volta
+// e mai scritte su disco: solo chi le ha può collegarsi. Ogni messaggio è HMAC-SHA256 | IV | AES-256-CBC; la firma copre
+// anche verso, sale della connessione e numero d'ordine, quindi non si può né alterare né ripetere un messaggio.
+#define SEAL (CC_SHA256_DIGEST_LENGTH + kCCBlockSizeAES128)
+@interface Peer : NSObject {
+@public
+    nw_connection_t c;
+    uint8_t salt[16];
+    uint64_t sent, got; // messaggi per verso: danno il numero d'ordine
+}
+@end
+@implementation Peer
+@end
+@interface Wireless : Link
+@property(readonly) BOOL ready; // l'iPad è collegato e ha dimostrato di avere le chiavi
+@end
+@implementation Wireless {
+    nw_listener_t _listener;
+    dispatch_queue_t _queue; // tutto ciò che segue si tocca solo da qui
+    dispatch_source_t _beat;
+    uint8_t _aes[kCCKeySizeAES256], _mac[CC_SHA256_DIGEST_LENGTH];
+    Peer *_peer, *_used; // collegato adesso; quello con cui Mirror ha cominciato
+    int _waiting;        // connessioni che non hanno ancora mostrato le chiavi
+    NSMutableArray<NSString *> *_in;
+    dispatch_semaphore_t _any;
+    uint64_t _done; // ultimo messaggio eseguito dalla pagina
+    CFAbsoluteTime _heard, _said;
+}
+- (instancetype)init {
+    self = [super init];
+    _blobs = [NSMutableData data];
+    _in = [NSMutableArray array];
+    _any = dispatch_semaphore_create(0);
+    _queue = dispatch_queue_create("wireless", dispatch_queue_attr_make_with_qos_class(NULL, QOS_CLASS_USER_INTERACTIVE, 0));
+    arc4random_buf(_aes, sizeof _aes);
+    arc4random_buf(_mac, sizeof _mac);
+    nw_parameters_t how = nw_parameters_create_secure_tcp(NW_PARAMETERS_DISABLE_PROTOCOL, ^(nw_protocol_options_t tcp) { nw_tcp_options_set_no_delay(tcp, true); });
+    nw_protocol_options_t ws = nw_ws_create_options(nw_ws_version_13);
+    nw_ws_options_set_maximum_message_size(ws, 1 << 16); // dall'iPad arrivano solo gesti
+    nw_protocol_stack_prepend_application_protocol(nw_parameters_copy_default_protocol_stack(how), ws);
+    _listener = nw_listener_create(how);
+    if (!_listener) return nil;
+    dispatch_semaphore_t open = dispatch_semaphore_create(0);
+    __weak Wireless *weak = self;
+    nw_listener_set_queue(_listener, _queue);
+    nw_listener_set_state_changed_handler(_listener, ^(nw_listener_state_t state, nw_error_t e) { if (state > nw_listener_state_waiting) dispatch_semaphore_signal(open); });
+    nw_listener_set_new_connection_handler(_listener, ^(nw_connection_t c) { [weak welcome:c]; });
+    nw_listener_start(_listener);
+    dispatch_semaphore_wait(open, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC));
+    _beat = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, _queue);
+    dispatch_source_set_timer(_beat, DISPATCH_TIME_NOW, NSEC_PER_SEC, NSEC_PER_SEC / 10);
+    dispatch_source_set_event_handler(_beat, ^{ [weak beat]; });
+    dispatch_resume(_beat);
+    return self;
+}
+// JavaScript da dare alla pagina via cavo: dove collegarsi e con quali chiavi. nil se il Mac non è in rete.
+- (NSString *)invitation {
+    NSMutableArray *urls = [NSMutableArray array];
+    struct ifaddrs *all = NULL;
+    getifaddrs(&all);
+    for (struct ifaddrs *i = all; i; i = i->ifa_next) {
+        if (!i->ifa_addr || i->ifa_addr->sa_family != AF_INET || !(i->ifa_flags & IFF_RUNNING) || strncmp(i->ifa_name, "en", 2)) continue;
+        [urls addObject:[NSString stringWithFormat:@"'ws://%s:%d'", inet_ntoa(((struct sockaddr_in *)i->ifa_addr)->sin_addr), nw_listener_get_port(_listener)]];
+    }
+    freeifaddrs(all);
+    NSString *(^hex)(const uint8_t *) = ^(const uint8_t *k) {
+        NSMutableString *h = [NSMutableString string];
+        for (int i = 0; i < 32; i++) [h appendFormat:@"%02x", k[i]];
+        return h;
+    };
+    return urls.count ? [NSString stringWithFormat:@"J([%@],'%@','%@')", [urls componentsJoinedByString:@","], hex(_aes), hex(_mac)] : nil;
+}
+- (void)welcome:(nw_connection_t)c {
+    if (_waiting >= 8) { nw_connection_cancel(c); return; }
+    Peer *p = [Peer new];
+    p->c = c;
+    arc4random_buf(p->salt, sizeof p->salt);
+    _waiting++;
+    __weak Wireless *weak = self;
+    nw_connection_set_queue(c, _queue);
+    nw_connection_set_state_changed_handler(c, ^(nw_connection_state_t state, nw_error_t e) {
+        if (state == nw_connection_state_ready) [weak push:[NSData dataWithBytes:p->salt length:sizeof p->salt] to:p];
+        else if (state == nw_connection_state_failed) nw_connection_cancel(p->c);
+        else if (state == nw_connection_state_cancelled) [weak lost:p];
+    });
+    nw_connection_start(c);
+    [self listen:p];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), _queue, ^{ if (!p->got) nw_connection_cancel(p->c); });
+}
+- (void)lost:(Peer *)p {
+    if (!p->got) _waiting--;
+    nw_connection_set_state_changed_handler(p->c, NULL); // altrimenti si tengono in vita a vicenda
+    if (p != _peer) return;
+    _peer = nil;
+    dispatch_semaphore_signal(_any);
+    [gScreen wake];
+}
+- (void)listen:(Peer *)p {
+    __weak Wireless *weak = self;
+    nw_connection_receive_message(p->c, ^(dispatch_data_t data, nw_content_context_t context, bool complete, nw_error_t error) {
+        if (error || !data || ![weak take:(NSData *)data from:p]) nw_connection_cancel(p->c);
+        else [weak listen:p];
+    });
+}
+// verso ('m' dal Mac, 'i' dall'iPad) | sale | numero d'ordine | corpo
+- (void)sign:(const uint8_t *)body length:(size_t)n way:(uint8_t)way order:(uint64_t)order peer:(Peer *)p into:(uint8_t *)out {
+    CCHmacContext h;
+    CCHmacInit(&h, kCCHmacAlgSHA256, _mac, sizeof _mac);
+    CCHmacUpdate(&h, &way, 1);
+    CCHmacUpdate(&h, p->salt, sizeof p->salt);
+    CCHmacUpdate(&h, &order, 8);
+    CCHmacUpdate(&h, body, n);
+    CCHmacFinal(&h, out);
+}
+- (BOOL)take:(NSData *)d from:(Peer *)p {
+    if (d.length < SEAL + kCCBlockSizeAES128) return NO;
+    const uint8_t *b = d.bytes, *body = b + CC_SHA256_DIGEST_LENGTH;
+    uint8_t seal[CC_SHA256_DIGEST_LENGTH];
+    [self sign:body length:d.length - CC_SHA256_DIGEST_LENGTH way:'i' order:p->got peer:p into:seal];
+    if (timingsafe_bcmp(seal, b, sizeof seal)) return NO;
+    NSMutableData *text = [NSMutableData dataWithLength:d.length];
+    size_t n = 0;
+    if (CCCrypt(kCCDecrypt, kCCAlgorithmAES, kCCOptionPKCS7Padding, _aes, sizeof _aes, body, b + SEAL, d.length - SEAL, text.mutableBytes, text.length, &n)) return NO;
+    text.length = n;
+    if (!p->got++) { // ha le chiavi: prende il posto della connessione di prima
+        _waiting--;
+        if (_peer) nw_connection_cancel(_peer->c);
+        _peer = p;
+        [_in removeAllObjects];
+    }
+    if (p != _peer) return NO;
+    _heard = CFAbsoluteTimeGetCurrent();
+    NSString *s = [[NSString alloc] initWithData:text encoding:NSASCIIStringEncoding]; // messaggi eseguiti | R()
+    if (!s) return NO;
+    [_in addObject:s];
+    dispatch_semaphore_signal(_any);
+    if ([s containsString:@";"]) [gScreen wake]; // c'è un gesto: subito
     return YES;
+}
+- (void)push:(NSData *)d to:(Peer *)p {
+    nw_content_context_t context = nw_content_context_create("m");
+    nw_content_context_set_metadata_for_protocol(context, nw_ws_create_metadata(nw_ws_opcode_binary));
+    nw_connection_send(p->c, dispatch_data_create(d.bytes, d.length, NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT), context, true, ^(nw_error_t e) {});
+}
+// lunghezza del JavaScript | JavaScript | immagini
+- (void)say:(NSString *)js blobs:(NSData *)blobs to:(Peer *)p {
+    NSData *code = [js dataUsingEncoding:NSUTF8StringEncoding];
+    uint32_t length = (uint32_t)code.length;
+    NSMutableData *plain = [NSMutableData dataWithBytes:&length length:4];
+    [plain appendData:code];
+    if (blobs) [plain appendData:blobs];
+    NSMutableData *out = [NSMutableData dataWithLength:SEAL + plain.length + kCCBlockSizeAES128];
+    uint8_t *b = out.mutableBytes, *body = b + CC_SHA256_DIGEST_LENGTH;
+    arc4random_buf(body, kCCBlockSizeAES128);
+    size_t n = 0;
+    CCCrypt(kCCEncrypt, kCCAlgorithmAES, kCCOptionPKCS7Padding, _aes, sizeof _aes, body, plain.bytes, plain.length, b + SEAL, out.length - SEAL, &n);
+    out.length = SEAL + n;
+    [self sign:body length:out.length - CC_SHA256_DIGEST_LENGTH way:'m' order:p->sent++ peer:p into:b];
+    [self push:out to:p];
+    _said = CFAbsoluteTimeGetCurrent();
+}
+// Un messaggio al secondo anche a riposo: se per 5 secondi non risponde, l'iPad non c'è più.
+- (void)beat {
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (_peer && now - _heard > 5) nw_connection_cancel(_peer->c);
+    else if (_peer && now - _said > 0.9) [self say:@"" blobs:nil to:_peer];
+}
+- (BOOL)ready {
+    __block BOOL yes;
+    dispatch_sync(_queue, ^{ yes = self->_peer != nil; });
+    return yes;
+}
+- (BOOL)attach {
+    dispatch_sync(_queue, ^{ self->_used = self->_peer; [self->_in removeAllObjects]; });
+    _done = 0;
+    return _used != nil;
+}
+- (BOOL)hear:(double)seconds {
+    dispatch_semaphore_wait(_any, dispatch_time(DISPATCH_TIME_NOW, seconds * NSEC_PER_SEC));
+    while (!dispatch_semaphore_wait(_any, DISPATCH_TIME_NOW)) {} // si leggono tutti insieme
+    __block NSArray *all;
+    __block BOOL same;
+    dispatch_sync(_queue, ^{ all = [self->_in copy]; [self->_in removeAllObjects]; same = self->_peer && self->_peer == self->_used; });
+    for (NSString *s in all) {
+        NSRange bar = [s rangeOfString:@"|"];
+        if (bar.location == NSNotFound) return NO;
+        _done = strtoull(s.UTF8String, NULL, 10);
+        if (bar.location + 1 < s.length && ![self heard:[s substringFromIndex:bar.location + 1]]) return NO;
+    }
+    return same;
+}
+// Le immagini non aspettano risposta: a frenare ci pensa chi conta quante ne ha disegnate. Tutto il resto sì.
+- (BOOL)run:(NSString *)js {
+    __block uint64_t mine = 0;
+    BOOL image = _blobs.length > 0;
+    if (js.length) dispatch_sync(_queue, ^{
+        if (!self->_peer || self->_peer != self->_used) return;
+        [self say:js blobs:self->_blobs to:self->_peer];
+        mine = self->_peer->sent;
+    });
+    _blobs.length = 0;
+    if (js.length && !mine) return NO;
+    if (!js.length || image) return [self hear:0];
+    for (CFAbsoluteTime t = CFAbsoluteTimeGetCurrent(); _done < mine && CFAbsoluteTimeGetCurrent() - t < 5;) if (![self hear:0.1]) return NO;
+    return _done >= mine;
+}
+- (BOOL)wait { return [self hear:0.25]; }
+- (void)close {
+    dispatch_source_cancel(_beat);
+    nw_listener_cancel(_listener);
+    dispatch_sync(_queue, ^{ if (self->_peer) nw_connection_cancel(self->_peer->c); });
 }
 @end
 
@@ -798,7 +1054,8 @@ static NSString *const kPage =
      // scorrimento, p terzo dito appoggiato, w tre dita (a: 1 sinistra, 2 destra, 3 su, 4 giù), una volta per gesto.
      // Il primo gesto in coda sveglia il Mac con un messaggio della console: nessuno deve chiedere di continuo.
      "window.E=[];var t=null,roll=0;"
-     "function add(k,x,y,a,b){if(!E.length)console.log('gesto');var l=E[E.length-1];a=a||0;b=b||0;if(l&&l[0]==k){if(k=='m')E.pop();if(k=='s'||k=='i'){E.pop();a+=l[3];b+=l[4]}}E.push([k,x,y,a,b])}"
+     "function tell(){if(window.W&&W.use){if(W.on)W.say()}else console.log('gesto')}"
+     "function add(k,x,y,a,b){if(!E.length)tell();var l=E[E.length-1];a=a||0;b=b||0;if(l&&l[0]==k){if(k=='m')E.pop();if(k=='s'||k=='i'){E.pop();a+=l[3];b+=l[4]}}E.push([k,x,y,a,b])}"
      "function mid(e){var x=0,y=0,n=e.touches.length;for(var k=0;k<n;k++){x+=e.touches[k].pageX/n;y+=e.touches[k].pageY/n}return{x:x,y:y}}"
      "function stop(){if(roll){clearInterval(roll);roll=0;add('e',0,0)}}"
      "function speed(){var l=t.v[t.v.length-1],f=t.v[0],q=l.t-f.t;return q>0&&Date.now()-l.t<60?{x:(l.x-f.x)/q,y:(l.y-f.y)/q}:{x:0,y:0}}"
@@ -829,11 +1086,31 @@ static NSString *const kPage =
      "if(m[4]){var h=m[3]-Math.abs(m[4]),to=m[1]+Math.max(0,-m[4]),fr=m[1]+Math.max(0,m[4]);"
      "if(m[2]<c.width||m[3]<c.height)Y.drawImage(c,0,0);Y.drawImage(c,m[0],fr,m[2],h,m[0],to,m[2],h);"
      "Y.canvas.style.zIndex=1;c.style.zIndex=0;var f=C;C=Y;Y=f}"
-     "u.i.forEach(function(i){if(i.naturalWidth)C.drawImage(i,i.x0,i.y0);URL.revokeObjectURL(i.src);P.push(i)});D++}}"
+     "u.i.forEach(function(i){if(i.naturalWidth)C.drawImage(i,i.x0,i.y0);URL.revokeObjectURL(i.src);P.push(i)});D++;if(window.W&&W.use&&W.on)W.say()}}"
      "window.U=function(m){var u={m:m,i:[],n:(arguments.length-1)/3};Q.push(u);for(var k=1;k<arguments.length;k+=3){"
-     "var i=P.pop()||new Image,b=atob(arguments[k+2]),n=b.length,a=new Uint8Array(n);while(n--)a[n]=b.charCodeAt(n);"
+     "var i=P.pop()||new Image,b=arguments[k+2],a;if(b.length==2&&typeof b!='string')a=B.subarray(b[0],b[0]+b[1]);" // via Wi-Fi: posto in B
+     "else{b=atob(b);var n=b.length;a=new Uint8Array(n);while(n--)a[n]=b.charCodeAt(n)}"
      "i.x0=arguments[k];i.y0=arguments[k+1];u.i.push(i);i.onload=i.onerror=function(){u.n--;go()};"
-     "i.src=URL.createObjectURL(new Blob([a],{type:'image/jpeg'}))}go()}";
+     "i.src=URL.createObjectURL(new Blob([a],{type:'image/jpeg'}))}go()};"
+     // J(indirizzi, chiavi): si collega al Mac via Wi-Fi e si ricollega da sola. Vedi Wireless. W.use = il Mac disegna da qui.
+     "window.J=function(urls,ke,km){if(window.W)W.quit();"
+     "var S=crypto.webkitSubtle,H={name:'HMAC',hash:{name:'SHA-256'}},w=window.W={on:0,use:0},s=null,tries=0,end=0,last=0;"
+     "function bytes(h){return new Uint8Array(h.match(/../g).map(function(x){return parseInt(x,16)}))}"
+     "w.say=function(){};w.quit=function(){end=1;w.on=w.use=0;clearInterval(w.t);if(s)s.close()};"
+     "function open(k){if(end)return;var c=s=new WebSocket(urls[tries++%urls.length]),salt=null,got=0,put=0,said=0,i=Promise.resolve(),o=i;"
+     "c.binaryType='arraybuffer';last=Date.now();"
+     "function tag(way,n,b){var a=new Uint8Array(25+b.length);a[0]=way;a.set(salt,1);new DataView(a.buffer).setUint32(17,n,true);a.set(b,25);return a}"
+     "c.onclose=function(){if(s==c){s=null;w.on=0;setTimeout(function(){if(!s)open(k)},tries<60?700:5000)}};"
+     "w.drop=function(){c.onclose();c.close()};"
+     "w.say=function(){if(said)return;said=1;o=o.then(function(){said=0;var v=crypto.getRandomValues(new Uint8Array(16)),t=got+'|'+(w.use?R():''),b=new Uint8Array(t.length);"
+     "for(var j=0;j<t.length;j++)b[j]=t.charCodeAt(j);return S.encrypt({name:'AES-CBC',iv:v},k[0],b).then(function(x){b=new Uint8Array(16+x.byteLength);b.set(v);b.set(new Uint8Array(x),16);"
+     "return S.sign(H,k[1],tag(105,put++,b))}).then(function(x){var a=new Uint8Array(32+b.length);a.set(new Uint8Array(x));a.set(b,32);if(c.readyState==1)c.send(a)})})['catch'](function(){c.close()})};"
+     "c.onmessage=function(m){var d=new Uint8Array(m.data),b=d.subarray(32);last=Date.now();if(!salt){salt=d;w.on=1;tries=0;w.say();return}"
+     "i=i.then(function(){return S.verify(H,k[1],d.subarray(0,32),tag(109,got,b))}).then(function(ok){if(!ok)throw 0;return S.decrypt({name:'AES-CBC',iv:b.subarray(0,16)},k[0],b.subarray(16))})"
+     ".then(function(p){p=new Uint8Array(p);var n=new DataView(p.buffer).getUint32(0,true),t='';for(var j=4;j<4+n;j+=8192)t+=String.fromCharCode.apply(null,p.subarray(j,Math.min(j+8192,4+n)));"
+     "window.B=p.subarray(4+n);if(n)try{(0,eval)(decodeURIComponent(escape(t)))}catch(e){}got++;w.say()})['catch'](function(){c.close()})}}"
+     "Promise.all([S.importKey('raw',bytes(ke),{name:'AES-CBC'},false,['encrypt','decrypt']),S.importKey('raw',bytes(km),H,false,['sign','verify'])]).then(function(k){open(k);"
+     "w.t=setInterval(function(){if(s&&Date.now()-last>5000)w.drop()},1000)})}";
 
 static NSString *const kBlank = @"C.fillRect(0,0,9999,9999)";
 
@@ -864,14 +1141,18 @@ static BOOL Locked(void) {
     NSDictionary *session = CFBridgingRelease(CGSessionCopyCurrentDictionary());
     return CGDisplayIsAsleep(CGMainDisplayID()) || [session[@"CGSSessionScreenIsLocked"] boolValue];
 }
-static void Mirror(AMDevice device, Inspector *web) {
+static Wireless *gNet; // c'è solo se il Wi-Fi è scelto o può servire
+
+static void Mirror(AMDevice device, Link *web) {
+    BOOL over = web == gNet;
     if (![web attach]) {
+        if (over) return;
         Status(@"gearshape.fill", NSColor.systemOrangeColor, L(@"Attiva Ispettore web", @"Turn on Web Inspector"),
             L(@"Sull'iPad: Impostazioni › Safari › Avanzate.", @"On the iPad: Settings › Safari › Advanced."), nil, NULL);
         return;
     }
-    if (![web run:kPage]) return;
-    sleep(1); // Safari assesta la dimensione visibile dopo aver letto il viewport
+    if (![web run:[NSString stringWithFormat:@"if(window.W)W.use=%d;%@", over, kPage]]) return;
+    if (!over) sleep(1); // Safari assesta la dimensione visibile dopo aver letto il viewport
     if (![web run:@"size()"] || !web.width) return;
     unsigned w = web.width, h = web.height;
     if (gScreen && ![gScreen fits:w height:h]) { [gScreen close]; gScreen = nil; }
@@ -888,10 +1169,26 @@ static void Mirror(AMDevice device, Inspector *web) {
     unsigned sent = 0, updates = 0; size_t bytes = 0;
     int tries = 3; // tentativi di collegamento; 0 se l'hai scollegato tu, per non insistere
     BOOL up = YES, was = NO;
-    CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent(), ipad = 0;
+    CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent(), ipad = 0, invited = 0;
+    NSString *trouble = nil;
     // esce se il cavo si stacca, la pagina si chiude o l'iPad viene ruotato: il chiamante riprova da capo
-    while (up && !gQuit && web.width == w && web.height == h) @autoreleasepool {
+    while (up && !gQuit && web.width == w && web.height == h && !(over && !gWifi)) @autoreleasepool {
         gSeen = CFAbsoluteTimeGetCurrent();
+        // il cavo dà alla pagina le chiavi per il Wi-Fi e continua a disegnare finché il Wi-Fi non è pronto
+        if (!over && (gWifi || gAuto)) {
+            if (!gNet) gNet = [Wireless new];
+            if (gNet.ready) { if (gWifi) break; }
+            else if (!invited) {
+                NSString *js = [gNet invitation];
+                if (js) up = [web run:js];
+                invited = gSeen;
+            } else if (gWifi && gSeen - invited > 12) {
+                UseWifi(NO);
+                invited = 0;
+                trouble = L(@"L'iPad non risponde via Wi-Fi: è sulla stessa rete del Mac?", @"The iPad isn't answering over Wi-Fi. Is it on the same network as the Mac?");
+            }
+        } else if (!over && gNet) { [gNet close]; gNet = nil; invited = 0; }
+        if (gWifi) trouble = nil;
         if (!gScreen.running) {
             if (was) { was = NO; up = [web run:kBlank]; tries = 0; } // niente immagine congelata
             if (Locked()) {
@@ -912,16 +1209,17 @@ static void Mirror(AMDevice device, Inspector *web) {
             usleep(300000);
             continue;
         }
-        if (!was) {
-            was = YES;
-            Status(@"checkmark.circle.fill", NSColor.systemGreenColor, L(@"Collegato", @"Connected"),
-                L(@"Chiudi questa finestra per scollegare l'iPad.", @"Close this window to disconnect the iPad."), nil, NULL);
-        }
-        NSString *js = [gScreen nextUpdate];
+        was = YES;
+        if (gWifi && !over) Status(@"arrow.triangle.2.circlepath", NSColor.secondaryLabelColor, L(@"Passo al Wi-Fi…", @"Switching to Wi-Fi…"),
+            L(@"Non staccare ancora il cavo.", @"Don't unplug the cable yet."), nil, NULL);
+        else Status(@"checkmark.circle.fill", NSColor.systemGreenColor, over ? L(@"Collegato via Wi-Fi", @"Connected over Wi-Fi") : L(@"Collegato", @"Connected"),
+            trouble ?: over && gDevice ? L(@"Ora puoi staccare il cavo.", @"You can unplug the cable now.") :
+            L(@"Chiudi questa finestra per scollegare l'iPad.", @"Close this window to disconnect the iPad."), nil, NULL);
+        NSString *js = [gScreen nextUpdate:web.blobs];
         CFAbsoluteTime t1 = CFAbsoluteTimeGetCurrent();
+        if (js) { sent++; updates++; bytes += web.blobs.length ?: js.length * 3 / 4; }
         up = [web run:js ?: @""];
-        if (js) { sent++; updates++; bytes += js.length * 3 / 4; }
-        while (up && (int)(sent - web.drawn) > 1 && web.width == w) up = [web run:@""]; // aspetta l'iPad: meglio saltare che accumulare ritardo
+        while (up && (int)(sent - web.drawn) > 1 && web.width == w) up = [web wait]; // aspetta l'iPad: meglio saltare che accumulare ritardo
         CFAbsoluteTime t = CFAbsoluteTimeGetCurrent();
         if (js) ipad += t - t1;
         if (getenv("IPAD2_LOG") && t - t0 > 2) {
@@ -931,9 +1229,13 @@ static void Mirror(AMDevice device, Inspector *web) {
         }
     }
     if (gClose) Touch(gClose, [gScreen origin]); // mai lasciare il mouse premuto
-    if (up) [web run:[NSString stringWithFormat:@"document.body.innerHTML='<p style=\"color:#888;font:24px sans-serif;text-align:center;padding-top:35%%\">%@</p>'",
-        L(@"Apri «iPad 2» sul Mac", @"Open “iPad 2” on the Mac")]];
-    if (up && gQuit) Ask(device, CFSTR("com.apple.mobile.diagnostics_relay"), @{@"Request" : @"Sleep"}); // schermo spento, come il tasto in alto
+    BOOL left = over && !gWifi;
+    if (up && (gQuit || left)) [web run:[NSString stringWithFormat:@"document.body.innerHTML='<p style=\"color:#888;font:24px sans-serif;text-align:center;padding-top:35%%\">%@</p>'%@",
+        // via Wi-Fi il Mac non può spegnere lo schermo dell'iPad, che a batteria si scaricherebbe
+        !over ? L(@"Apri «iPad 2» sul Mac", @"Open “iPad 2” on the Mac") : gQuit ? L(@"Scollegato. Premi il tasto in alto per spegnere lo schermo.", @"Disconnected. Press the top button to turn the screen off.") :
+        L(@"Collega il cavo per continuare", @"Plug in the cable to continue"), gQuit || !gAuto ? @";if(window.W)W.quit()" : @""]];
+    AMDevice d = device ?: gDevice;
+    if (up && gQuit && d && (device || !AMDeviceConnect(d))) Ask(d, CFSTR("com.apple.mobile.diagnostics_relay"), @{@"Request" : @"Sleep"}); // schermo spento, come il tasto in alto
 }
 
 // Mai toccare altri iPhone o iPad collegati. Appena rilevato può essere occupato: si riprova per un po'.
@@ -944,18 +1246,30 @@ static void Consider(AMDevice d, int tries) {
     }
     NSString *type = CFBridgingRelease(AMDeviceCopyValue(d, NULL, CFSTR("ProductType")));
     AMDeviceDisconnect(d);
-    if ([type hasPrefix:@"iPad2,"]) gDevice = d;
+    if (![type hasPrefix:@"iPad2,"]) return;
+    gDevice = d;
+    if (gAuto) UseWifi(NO);
 }
 static void DeviceChanged(struct AMNote *n, void *ctx) {
     if (n->msg == 1) Consider(CFRetain(n->device), 20);
-    else if (n->msg == 2 && n->device == gDevice) gDevice = NULL;
+    else if (n->msg == 2 && n->device == gDevice) {
+        gDevice = NULL;
+        if (gAuto && gNet) UseWifi(YES);
+    }
 }
 
 static void Loop(void) {
     for (int i = 0; i < 20 && !gDevice && !gQuit; i++) usleep(100000); // se è già attaccato si trova subito: niente avviso inutile
-    for (; !gQuit; sleep(1)) @autoreleasepool {
-        if (gScreen && CFAbsoluteTimeGetCurrent() - gSeen > 10) { [gScreen close]; gScreen = nil; } // le finestre tornano sul Mac
+    for (; !gQuit; sleep(gWifi && gNet.ready ? 0 : 1)) @autoreleasepool {
+        if (gScreen && CFAbsoluteTimeGetCurrent() - gSeen > (gWifi ? 30 : 10)) { [gScreen close]; gScreen = nil; } // le finestre tornano sul Mac
+        if (gWifi && gNet.ready) { Mirror(NULL, gNet); continue; }
+        if (!gWifi && !gAuto && gNet) { [gNet close]; gNet = nil; } // nessuna porta aperta se non serve
         AMDevice d = gDevice;
+        if (!d && gWifi && gNet) {
+            Status(@"wifi.exclamationmark", NSColor.systemOrangeColor, L(@"Cerco l'iPad via Wi-Fi…", @"Looking for the iPad on Wi-Fi…"),
+                L(@"Se hai chiuso «Mac» sull'iPad, ricollega il cavo.", @"If you closed “Mac” on the iPad, plug the cable back in."), nil, NULL);
+            continue;
+        }
         if (!d) {
             Status(@"cable.connector", NSColor.systemOrangeColor, L(@"Collega l'iPad", @"Connect the iPad"),
                 L(@"Attacca il cavo, poi premi il tasto Home.", @"Plug in the cable, then press Home."), nil, NULL);
@@ -1002,6 +1316,14 @@ static void Loop(void) {
         dispatch_async(dispatch_get_main_queue(), ^{ gHint.stringValue = L(@"L'iPad non risponde: sbloccalo e riprova.", @"The iPad isn't answering: unlock it and try again."); });
     });
 }
+- (void)chooseLink:(NSSegmentedControl *)sender {
+    gWifi = sender.selectedSegment;
+    [gScreen wake];
+}
+- (void)chooseAuto:(NSButton *)sender {
+    gAuto = sender.state;
+    [NSUserDefaults.standardUserDefaults setBool:gAuto forKey:@"automatic"];
+}
 - (void)openSettings:(id)sender {
     [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:@"x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"]];
 }
@@ -1046,8 +1368,32 @@ static int Check(void) {
     return !s;
 }
 
+// Dall'altra parte c'è prove/wifi.js, con il codice vero della pagina: ogni messaggio deve arrivare intero e nell'ordine.
+static int CheckWifi(void) {
+    Wireless *web = [Wireless new];
+    printf("%s\n", web.invitation.UTF8String);
+    fflush(stdout);
+    for (int i = 0; i < 200 && !web.ready; i++) usleep(50000);
+    BOOL ok = [web attach] && [web run:@"W.use=1;window.sum=0;R=function(){return'7x'+(window.B?B.length:0)+'x'+sum}"];
+    unsigned sum = 0;
+    for (int n = 1; ok && n < 400000; n = n * 3 + 1) {
+        NSMutableData *d = [NSMutableData dataWithLength:n];
+        arc4random_buf(d.mutableBytes, n);
+        for (int i = 0; i < n; i++) sum = (sum * 31 + ((uint8_t *)d.bytes)[i]) % 65521;
+        [web.blobs appendData:d];
+        ok = [web run:@"for(var i=0;i<B.length;i++)sum=(sum*31+B[i])%65521"];
+        for (int i = 0; ok && i < 20 && (web.height != n || web.drawn != sum); i++) ok = [web wait];
+        ok = ok && web.width == 7 && web.height == n && web.drawn == sum;
+    }
+    printf("%s\n", ok ? "OK" : "FALLITO");
+    fflush(stdout);
+    getchar(); // le prove di attacco continuano finché di là non hanno finito
+    return !ok;
+}
+
 int main(int argc, const char *argv[]) {
     @autoreleasepool {
+        if (argc > 1 && !strcmp(argv[1], "--check-wifi")) return CheckWifi();
         [NSApplication sharedApplication];
         if (argc > 1 && !strcmp(argv[1], "--check")) {
             dispatch_async(dispatch_get_global_queue(0, 0), ^{ exit(Check()); });
@@ -1072,6 +1418,7 @@ int main(int argc, const char *argv[]) {
         [own addItemWithTitle:L(@"Esci da iPad 2", @"Quit iPad 2") action:@selector(terminate:) keyEquivalent:@"q"];
         [windows addItemWithTitle:L(@"Riduci a icona", @"Minimize") action:@selector(performMiniaturize:) keyEquivalent:@"m"];
         [windows addItemWithTitle:L(@"Chiudi e scollega", @"Close and Disconnect") action:@selector(performClose:) keyEquivalent:@"w"];
+        gAuto = [NSUserDefaults.standardUserDefaults boolForKey:@"automatic"];
         NSWindow *window = StatusWindow();
         Status(@"ellipsis", NSColor.secondaryLabelColor, L(@"Avvio…", @"Starting…"), L(@"Cerco l'iPad.", @"Looking for the iPad."), nil, NULL);
         [window center];

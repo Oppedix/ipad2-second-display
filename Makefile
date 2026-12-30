@@ -12,7 +12,7 @@ all: build/airplay.a
 	cp icona.icns Mac.mobileconfig "$(APP)/Contents/Resources/"
 	clang -fobjc-arc -O2 -Wall -Iuxplay ipad2.m build/airplay.a -o "$(BIN)" $(BREW)/openssl@3/lib/libcrypto.a \
 		$(BREW)/libplist/lib/libplist-2.0.a -framework AppKit -framework CoreAudio -framework CoreMedia \
-		-framework CoreVideo -framework ImageIO -framework Symbols -framework VideoToolbox
+		-framework CoreVideo -framework ImageIO -framework Network -framework Symbols -framework VideoToolbox
 	codesign -fs "$(or $(SIGN),-)" "$(APP)"
 
 build/airplay.a: $(OBJ)
@@ -25,7 +25,7 @@ build/%.o: uxplay/%.c
 
 check: all
 	"$(BIN)" --check
-	@if command -v node >/dev/null; then node prove/gesti.js; else echo "gesti veri: saltati, manca node"; fi
+	@if command -v node >/dev/null; then node prove/gesti.js && node prove/wifi.js "$(BIN)"; else echo "gesti veri e Wi-Fi: saltati, manca node"; fi
 
 install: all
 	rm -rf "/Applications/$(APP)"
