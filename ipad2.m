@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright (C) 2026 Oppedix
 //
-// iPad 2 come secondo monitor via cavo USB, senza app né jailbreak sull'iPad e senza catturare lo schermo.
+// iPad 2 come secondo monitor via cavo USB o Wi-Fi, senza app né jailbreak sull'iPad e senza catturare lo schermo.
 // macOS lo tratta come schermo esteso AirPlay: un ricevitore locale (uxplay/) riceve il video, qui si decodifica, si
 // cerca cosa è cambiato e si manda all'iPad come JPEG -> Web Inspector di Safari (servizio USB di iOS) -> pagina
+// Via Wi-Fi la strada è un'altra (vedi Wireless): la pagina si collega al Mac con le chiavi ricevute dal cavo.
 //
 // Uso:   apri «iPad 2» sul Mac e tocca «Mac» sulla Home dell'iPad. Chiudi la finestra sul Mac: tutto si spegne.
 // Una volta sola, sull'iPad: Impostazioni > Safari > Avanzate > Ispettore web; Generali > Blocco automatico > Mai;
@@ -68,6 +69,7 @@ static NSButton *gButton;
 static NSSegmentedControl *gChoice;
 static volatile BOOL gQuit;
 static volatile BOOL gWifi, gAuto; // si disegna via Wi-Fi; si passa da soli al Wi-Fi quando il cavo si stacca
+static volatile double gLater = 0.4; // attesa che copre le pause del Wi-Fi: cresce fino a 0,8 s se il suono arriva tardi
 static volatile BOOL gSound, gSpeaker; // via Wi-Fi il suono è scelto sull'iPad; in questo momento esce da lì
 
 static void UseWifi(BOOL yes) {
@@ -375,7 +377,9 @@ static void Decoded(void *c, void *frame, OSStatus status, VTDecodeInfoFlags fla
     Screen *s = (__bridge Screen *)c;
     if (status || !image) return;
     @synchronized(s) {
-        if (s->_count == 64) [s take:INFINITY];
+        // in attesa del suono la fila si allunga: 30 al secondo bastano, l'iPad non ne disegna di più
+        if (s->_count > 1 && s->_at - s->_line[s->_count - 2].at < 0.03) CVPixelBufferRelease(s->_line[--s->_count].image);
+        if (s->_count == 64) CVPixelBufferRelease([s take:INFINITY]);
         s->_line[s->_count].image = CVPixelBufferRetain(image);
         s->_line[s->_count++].at = s->_at;
     }
@@ -453,13 +457,12 @@ static void Decoded(void *c, void *frame, OSStatus status, VTDecodeInfoFlags fla
     if (sample) CFRelease(sample);
     if (block) CFRelease(block);
 }
-// Suono e immagini portano la stessa ora di macOS: basta mostrarli tutti alla loro ora più LATER per averli insieme.
+// Suono e immagini portano la stessa ora di macOS: basta mostrarli tutti alla loro ora più gLater per averli insieme.
 // Le immagini però aspettano solo se si sente qualcosa e non stai toccando l'iPad, altrimenti il tocco sembrerebbe lento.
-#define LATER 0.3 // copre le pause normali del Wi-Fi
 - (void)heard:(const int16_t *)pcm frames:(unsigned)n at:(double)at {
     if (!gSpeaker) return;
     for (unsigned i = 0; i < n * 2; i++) if (abs(pcm[i]) > 30) { _voice = Now(); break; }
-    [gNet play:pcm frames:n at:at + LATER];
+    [gNet play:pcm frames:n at:at + gLater];
 }
 - (void)touched { _touch = Now(); }
 // Il fotogramma più recente fra quelli in fila la cui ora è passata; i più vecchi si saltano. Va rilasciato.
@@ -529,7 +532,7 @@ static void Decoded(void *c, void *frame, OSStatus status, VTDecodeInfoFlags fla
     }
     double pause = _shown || !CGRectIsNull(_rough) ? 0.1 : 1, now = Now(), until = INFINITY;
     if (gSpeaker && now - _voice < 0.6 && now - _touch > 2) {
-        until = now - LATER + lead; // lead: quanto ci mette un'immagine ad arrivare ed essere disegnata
+        until = now - gLater + lead; // lead: quanto ci mette un'immagine ad arrivare ed essere disegnata
         @synchronized(self) { if (_count) pause = MIN(pause, MAX(0, _line[0].at - until)); }
     }
     BOOL settle = dispatch_semaphore_wait(_ready, dispatch_time(DISPATCH_TIME_NOW, pause * NSEC_PER_SEC)) != 0;
@@ -1121,7 +1124,8 @@ static void Touch(const char *gesture, CGPoint origin) {
 @interface Peer : NSObject {
 @public
     nw_connection_t c;
-    uint8_t salt[16];
+    uint8_t salt[32]; // metà a caso dal Mac e metà dall'iPad: nessuno dei due accetta la registrazione di un'altra volta
+    BOOL met;         // la metà dell'iPad è arrivata
     uint64_t sent, got; // messaggi per verso: danno il numero d'ordine
 }
 @end
@@ -1137,6 +1141,7 @@ static void Touch(const char *gesture, CGPoint origin) {
     NSMutableArray<NSString *> *_in;
     dispatch_semaphore_t _any;
     uint64_t _done; // ultimo messaggio eseguito dalla pagina
+    int _late;      // pezzi di suono arrivati tardi e buttati
     double _shipped[8]; // partenza delle ultime immagini
     unsigned _images;
     NSMutableData *_sound; // μ-law stereo in attesa di partire
@@ -1192,12 +1197,12 @@ static void Touch(const char *gesture, CGPoint origin) {
     if (_waiting >= 8) { nw_connection_cancel(c); return; }
     Peer *p = [Peer new];
     p->c = c;
-    arc4random_buf(p->salt, sizeof p->salt);
+    arc4random_buf(p->salt, 16);
     _waiting++;
     __weak Wireless *weak = self;
     nw_connection_set_queue(c, _queue);
     nw_connection_set_state_changed_handler(c, ^(nw_connection_state_t state, nw_error_t e) {
-        if (state == nw_connection_state_ready) [weak push:[NSData dataWithBytes:p->salt length:sizeof p->salt] to:p];
+        if (state == nw_connection_state_ready) [weak push:[NSData dataWithBytes:p->salt length:16] to:p];
         else if (state == nw_connection_state_failed) nw_connection_cancel(p->c);
         else if (state == nw_connection_state_cancelled) [weak lost:p];
     });
@@ -1231,6 +1236,11 @@ static void Touch(const char *gesture, CGPoint origin) {
     CCHmacFinal(&h, out);
 }
 - (BOOL)take:(NSData *)d from:(Peer *)p {
+    if (!p->met) {
+        if (d.length != 16) return NO;
+        memcpy(p->salt + 16, d.bytes, 16);
+        return p->met = YES;
+    }
     if (d.length < SEAL + kCCBlockSizeAES128) return NO;
     const uint8_t *b = d.bytes, *body = b + CC_SHA256_DIGEST_LENGTH;
     uint8_t seal[CC_SHA256_DIGEST_LENGTH];
@@ -1248,7 +1258,7 @@ static void Touch(const char *gesture, CGPoint origin) {
     }
     if (p != _peer) return NO;
     _heard = CFAbsoluteTimeGetCurrent();
-    NSString *s = [[NSString alloc] initWithData:text encoding:NSASCIIStringEncoding]; // messaggi eseguiti | R()
+    NSString *s = [[NSString alloc] initWithData:text encoding:NSASCIIStringEncoding]; // messaggi eseguiti , suoni in ritardo | R()
     if (!s) return NO;
     [_in addObject:s];
     dispatch_semaphore_signal(_any);
@@ -1290,7 +1300,7 @@ static void Touch(const char *gesture, CGPoint origin) {
 }
 - (BOOL)attach {
     dispatch_sync(_queue, ^{ self->_used = self->_peer; [self->_in removeAllObjects]; });
-    _done = _images = 0;
+    _done = _images = _late = 0;
     _lead = 0.05;
     _sounding = NO;
     return _used != nil;
@@ -1304,7 +1314,11 @@ static void Touch(const char *gesture, CGPoint origin) {
     for (NSString *s in all) {
         NSRange bar = [s rangeOfString:@"|"];
         if (bar.location == NSNotFound) return NO;
-        _done = strtoull(s.UTF8String, NULL, 10);
+        char *more; // messaggi eseguiti , suoni in ritardo
+        _done = strtoull(s.UTF8String, &more, 10);
+        int late = atoi(more + (*more == ','));
+        if (late > _late) gLater = MIN(gLater + 0.1, 0.8);
+        _late = late;
         _sounding = [s characterAtIndex:MAX(bar.location, 1) - 1] == 's';
         unsigned before = _drawn;
         if (bar.location + 1 < s.length && ![self heard:[s substringFromIndex:bar.location + 1]]) return NO;
@@ -1391,7 +1405,7 @@ static NSString *const kPage =
      "K.onfocus=function(){W.kb=1;K.setSelectionRange(2,2);setTimeout(function(){scrollTo(0,0);if(W.kb)add('k',C.canvas.height-(C.canvas.width<C.canvas.height?313:407),0)},350)};" // altezza della tastiera di iOS 9
      "K.onblur=function(){W.kb=0;scrollTo(0,0);add('k',0,0)};window.onorientationchange=function(){K.blur()}}"
      "function sound(){if(W.snd&&!window.X){X=new webkitAudioContext;var q=X.createBufferSource();q.buffer=X.createBuffer(1,1,44100);q.connect(X.destination);q.start(0)}}"
-     "if(window.W){W.kb=0;if(W.use)bar()}"
+     "if(window.W){W.kb=W.late=0;if(W.use)bar()}"
      // E = gesti da consegnare al Mac [tipo,x,y,a,b]: c clic, r destro, d/m/u trascina, s scorri di a,b, i inerzia, e fine
      // scorrimento, p terzo dito appoggiato, w tre dita (a: 1 sinistra, 2 destra, 3 su, 4 giù), una volta per gesto.
      // Il primo gesto in coda sveglia il Mac con un messaggio della console: nessuno deve chiedere di continuo.
@@ -1440,7 +1454,7 @@ static NSString *const kPage =
      "var L=[];for(var k=0;k<256;k++){var u=~k&255,v=(((u&15)<<3)+132<<(u>>4&7))-132;L[k]=(u&128?-v:v)/32768}"
      "window.A=function(now,at){if(!window.X||!X.currentTime)return;var c=X.currentTime,o=c-now,n=B.length/2;"
      "if(!(c-A.t<5&&c>=A.t)){A.p=c-A.t<10&&c>=A.t?A.q:o;A.q=o;A.t=c}A.q=Math.min(A.q,o);"
-     "at+=Math.min(A.p,A.q);var e=A.n-at,g=1;if(!(Math.abs(e)<.06)){A.n=at;e=0}if(A.n<c+.005){A.late=(A.late||0)+1;A.n=0;return}"
+     "at+=Math.min(A.p,A.q);var e=A.n-at,g=1;if(!(Math.abs(e)<.06)){A.n=at;e=0}if(A.n<c+.005){if(window.W)W.late=(W.late||0)+1;A.n=0;return}"
      "if(Math.abs(e)>.004)g=1+Math.max(-.004,Math.min(.004,e/10));"
      "var s=X.createBufferSource(),b=(A.b=A.b||[]).length<30?X.createBuffer(2,n,44100):A.b.shift(),l=b.getChannelData(0),r=b.getChannelData(1);A.b.push(b);"
      "for(var k=0;k<n;k++){l[k]=L[B[2*k]];r[k]=L[B[2*k+1]]}s.buffer=b;s.playbackRate.value=g;s.connect(X.destination);s.start(A.n);A.n+=n/44100/g};"
@@ -1449,15 +1463,15 @@ static NSString *const kPage =
      "var S=crypto.webkitSubtle,H={name:'HMAC',hash:{name:'SHA-256'}},w=window.W={on:0,use:0},s=null,tries=0,end=0,last=0;"
      "function bytes(h){return new Uint8Array(h.match(/../g).map(function(x){return parseInt(x,16)}))}"
      "w.say=function(){};w.quit=function(){end=1;w.on=w.use=0;clearInterval(w.t);if(s)s.close()};"
-     "function open(k){if(end)return;var c=s=new WebSocket(urls[tries++%urls.length]),salt=null,got=0,put=0,said=0,i=Promise.resolve(),o=i;"
-     "c.binaryType='arraybuffer';last=Date.now();"
-     "function tag(way,n,b){var a=new Uint8Array(25+b.length);a[0]=way;a.set(salt,1);new DataView(a.buffer).setUint32(17,n,true);a.set(b,25);return a}"
+     "function open(k){if(end)return;var c=s=new WebSocket(urls[tries++%urls.length]),mine=crypto.getRandomValues(new Uint8Array(16)),salt=null,got=0,put=0,said=0,i=Promise.resolve(),o=i;"
+     "c.binaryType='arraybuffer';last=Date.now();c.onopen=function(){c.send(mine)};"
+     "function tag(way,n,b){var a=new Uint8Array(41+b.length);a[0]=way;a.set(salt,1);new DataView(a.buffer).setUint32(33,n,true);a.set(b,41);return a}"
      "c.onclose=function(){if(s==c){s=null;w.on=0;setTimeout(function(){if(!s)open(k)},tries<60?700:5000)}};"
      "w.drop=function(){c.onclose();c.close()};"
-     "w.say=function(){if(said)return;said=1;o=o.then(function(){said=0;var v=crypto.getRandomValues(new Uint8Array(16)),t=got+(window.X&&X.currentTime?'s|':'|')+(w.use?R():''),b=new Uint8Array(t.length);"
+     "w.say=function(){if(said)return;said=1;o=o.then(function(){said=0;var v=crypto.getRandomValues(new Uint8Array(16)),t=got+','+(w.late||0)+(window.X&&X.currentTime?'s|':'|')+(w.use?R():''),b=new Uint8Array(t.length);"
      "for(var j=0;j<t.length;j++)b[j]=t.charCodeAt(j);return S.encrypt({name:'AES-CBC',iv:v},k[0],b).then(function(x){b=new Uint8Array(16+x.byteLength);b.set(v);b.set(new Uint8Array(x),16);"
      "return S.sign(H,k[1],tag(105,put++,b))}).then(function(x){var a=new Uint8Array(32+b.length);a.set(new Uint8Array(x));a.set(b,32);if(c.readyState==1)c.send(a)})})['catch'](function(){c.close()})};"
-     "c.onmessage=function(m){var d=new Uint8Array(m.data),b=d.subarray(32);last=Date.now();if(!salt){salt=d;w.on=1;tries=0;w.say();return}"
+     "c.onmessage=function(m){var d=new Uint8Array(m.data),b=d.subarray(32);last=Date.now();if(!salt){salt=new Uint8Array(32);salt.set(d);salt.set(mine,16);w.on=1;tries=0;w.say();return}"
      "i=i.then(function(){return S.verify(H,k[1],d.subarray(0,32),tag(109,got,b))}).then(function(ok){if(!ok)throw 0;return S.decrypt({name:'AES-CBC',iv:b.subarray(0,16)},k[0],b.subarray(16))})"
      ".then(function(p){p=new Uint8Array(p);var n=new DataView(p.buffer).getUint32(0,true),t='';for(var j=4;j<4+n;j+=8192)t+=String.fromCharCode.apply(null,p.subarray(j,Math.min(j+8192,4+n)));"
      "window.B=p.subarray(4+n);if(n)try{(0,eval)(decodeURIComponent(escape(t)))}catch(e){}got++;w.say()})['catch'](function(){c.close()})}}"
@@ -1592,8 +1606,8 @@ static BOOL Mirror(AMDevice device, Link *web) {
         CFAbsoluteTime t = CFAbsoluteTimeGetCurrent();
         if (js) ipad += t - t1;
         if (getenv("IPAD2_LOG") && t - t0 > 2) {
-            fprintf(stderr, "%.1f aggiornamenti/s, %zu KB l'uno, invio+disegno %.0f ms\n", updates / (t - t0),
-                    bytes / MAX(updates, 1) / 1024, ipad / MAX(updates, 1) * 1000);
+            fprintf(stderr, "%.1f aggiornamenti/s, %zu KB l'uno, invio+disegno %.0f ms, attesa del suono %.1f s\n", updates / (t - t0),
+                    bytes / MAX(updates, 1) / 1024, ipad / MAX(updates, 1) * 1000, gSpeaker && gNet.sounding ? gLater : 0);
             updates = 0; ipad = 0; bytes = 0; t0 = t;
         }
     }

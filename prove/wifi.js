@@ -1,5 +1,5 @@
 // Collega il codice vero della pagina (J in kPage) al codice vero del Mac (Wireless), poi prova a imbrogliare: chiave
-// sbagliata, messaggio alterato, messaggio ripetuto. Il Mac deve chiudere ogni volta. Uso: node prove/wifi.js <eseguibile>
+// sbagliata, messaggio alterato, messaggio ripetuto, vecchia registrazione. Ogni volta si deve chiudere. Uso: node prove/wifi.js <eseguibile>
 const fs=require('fs'),vm=require('vm'),{spawn}=require('child_process');
 const src=fs.readFileSync(__dirname+'/../ipad2.m','utf8'),blk=src.slice(src.indexOf('NSString *const kPage ='),src.indexOf('static NSString *const kBlank'));
 const page=blk.split('\n').slice(1).map(l=>l.match(/^\s*@?"(.*)";?\s*(\/\/.*)?$/)).filter(Boolean).map(m=>m[1].replace(/\\"/g,'"').replace(/\\\\/g,'\\')).join('');
@@ -31,5 +31,10 @@ const refused=async(call,f)=>{mangle=f;last=null;vm.runInThisContext(call);while
   vm.runInThisContext(call);say('messaggi fino a 300 KB interi e in ordine',await line(1)=='OK');W.quit();
   let n=0;say('messaggio alterato respinto',await refused(call,(s,b,send)=>{if(n++==1)b[b.length-1]^=1;send(b)}));
   n=0;say('messaggio ripetuto respinto',await refused(call,(s,b,send)=>{send(b);if(n++==1)send(b)}));
+  // un finto Mac ripete all'iPad una connessione registrata: la pagina non deve eseguire nulla
+  const tape=[];mangle=null;const Tap=WebSocket;globalThis.WebSocket=class extends Tap{constructor(u){super(u);this.addEventListener('message',e=>tape.push(e.data))}};
+  vm.runInThisContext(call);while(tape.length<3)await later(50);W.quit();const heard=tape.slice();
+  let ran=0,shut=0;globalThis.WebSocket=class{constructor(){this.readyState=1;setTimeout(()=>{this.onopen();heard.forEach(d=>this.onmessage({data:d}))},5)}send(){}close(){shut=1;this.onclose&&this.onclose()}};
+  const ev=globalThis.eval;globalThis.eval=x=>{ran++;return ev(x)};vm.runInThisContext(call);await later(300);const got=ran||!shut;W.quit();globalThis.eval=ev;say('registrazione respinta dall\'iPad',!got);
   mac.stdin.end();process.exit(ok?0:1)})();
 setTimeout(()=>{console.log('Wi-Fi: FALLITO, tempo scaduto');mac.kill();process.exit(1)},40000);

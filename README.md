@@ -1,12 +1,15 @@
 # iPad 2 as a second display for your Mac
 
-Turn an old iPad 2 into a real extra monitor for your Mac, over its USB cable. No jailbreak, nothing to buy, and no app to install on the iPad.
+Turn an old iPad 2 into a real extra monitor for your Mac, over its USB cable or your Wi-Fi. No jailbreak, nothing to buy, and no app to install on the iPad.
 
 ![The Mac window in three states: connect the iPad, tap “Mac” on the iPad, connected](docs/window.png)
 
 - **A real display.** macOS sees an extra monitor: drag windows onto it, arrange it in System Settings, give it its own wallpaper.
 - **Touch works.** Tap, drag, scroll and swipe between desktops from the iPad.
-- **Works offline.** Everything goes through the cable.
+- **Cable or Wi-Fi.** Start on the cable, switch to Wi-Fi, unplug, and use your Mac from the sofa.
+- **A home screen for your favourite apps.** Over Wi-Fi the iPad shows a few big icons. Tap one and it fills the screen. Type with the iPad's own keyboard.
+- **Sound in sync.** Over Wi-Fi, sound can play on the iPad, matched to the picture.
+- **Works offline.** On the cable, nothing touches your network.
 - **No “your screen is being shared” warning.** Nothing records your screen, so the app doesn't need that permission.
 
 ## What you need
@@ -47,6 +50,26 @@ This puts **iPad 2** in your Applications folder.
 
 Close the Mac window to stop. The display goes away and the iPad goes to sleep.
 
+### Without the cable
+
+1. Put the iPad on the same Wi-Fi network as the Mac.
+2. With the cable still in, choose **Wi-Fi** in the Mac window.
+3. When it says **Connected over Wi-Fi**, unplug.
+
+The iPad shows its home screen. The small tab on its right edge has two buttons: **Home** and **Keyboard**. Drag the tab up or down if it's in the way.
+
+- **Sound on Wi-Fi** chooses where sound plays. For the iPad, tap its screen once to start it. If you hear nothing, check the iPad's side switch.
+- **Switch to Wi-Fi when unplugged** does step 2 for you every time.
+- Turn the iPad to use it upright. The display takes about 10 seconds to follow.
+
+Good to know:
+
+- Each wireless session starts from the cable, because that's how the iPad gets its secret key. If you close “Mac” on the iPad, plug it back in.
+- The Mac must already be unlocked, and it stays awake and unlocked while you use it. Anyone next to it can use it too.
+- When you finish over Wi-Fi, press the iPad's top button to turn off its screen.
+
+### Touch
+
 | On the iPad | On the Mac |
 | --- | --- |
 | Tap, double-tap | Click, double-click |
@@ -61,6 +84,8 @@ Close the Mac window to stop. The display goes away and the iPad goes to sleep.
 - **The iPad isn't found.** Press its Home button to wake it and check the cable.
 - **Nothing happens after tapping “Mac”.** Check that Web Inspector is on.
 - **The display doesn't connect by itself.** Open Control Center › Screen Mirroring and choose “iPad 2”.
+- **“The iPad isn't answering over Wi-Fi.”** Check that both are on the same network, and that it isn't a guest network. If the Mac's firewall is on, allow incoming connections for “iPad 2”.
+- **Wi-Fi is jerky.** It's almost always the signal. Move closer to the router, or connect the Mac to it with a network cable.
 - **The iPad shows a completely black desktop.** macOS sometimes leaves a new desktop unpainted. Close the app and open it again.
 - **Touch stops working after you rebuild the app.** macOS ties the permission to the app's signature. Remove “iPad 2” from Accessibility and add it again.
 
@@ -70,11 +95,15 @@ To remove everything, delete the app from the Mac, then on the iPad delete the p
 
 The app runs an AirPlay receiver that only this Mac can reach, so macOS treats it as an extended display. It decodes the video, works out what changed or scrolled, and sends just those parts to the iPad. They travel through Safari's Web Inspector, which iOS already offers over USB. Touches come back the same way.
 
-Expect about 35–40 updates per second when scrolling and about 30 with full-screen video. No sound is sent to the iPad.
+iOS 9 blocks Web Inspector over Wi-Fi. So the Mac uses the cable to hand the page two random keys, new each time and never saved, and the page opens its own connection back to the Mac. Every message is encrypted (AES-256) and signed (HMAC-SHA-256), so other devices on the network can't read it, change it, repeat it or connect. The Mac only accepts these connections while Wi-Fi is in use or automatic switching is on.
+
+macOS stamps every picture and every piece of sound with the same clock. Over Wi-Fi the app plays both at the same short delay after their stamp (0.4 seconds, up to 0.8 if your network needs it), which hides normal pauses and keeps them together. Pictures stop waiting as soon as you touch the iPad, so touch stays quick.
+
+On the cable, expect about 35–40 updates per second when scrolling and about 30 with full-screen video. Over Wi-Fi, video ran at 20–26 with a weak signal, with short dips. On the cable, sound always stays on the Mac.
 
 It relies on private, undocumented parts of macOS and iOS, so a system update can break it.
 
-`make check` runs the tests. The touch test needs Node.js; it is skipped if you don't have it. The code is one file, [`ipad2.m`](ipad2.m), with comments in Italian. The app itself speaks English and Italian.
+`make check` runs the tests. The touch and Wi-Fi tests need Node.js 22 or later; they are skipped if you don't have it. The code is one file, [`ipad2.m`](ipad2.m), with comments in Italian. The app itself speaks English and Italian.
 
 ## Credits
 
