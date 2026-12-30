@@ -16,6 +16,7 @@
 #import <CoreAudio/CoreAudio.h>
 #import <ImageIO/ImageIO.h>
 #import <Network/Network.h>
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <VideoToolbox/VideoToolbox.h>
 #import <arpa/inet.h>
 #import <dlfcn.h>
@@ -301,6 +302,7 @@ static Wireless *gNet; // c'è solo se il Wi-Fi è scelto o può servire
 @interface Screen : NSObject
 @property(readonly) BOOL running; // macOS sta usando questo schermo
 - (void)touched;
+- (NSScreen *)screen;
 @end
 @implementation Screen {
     raop_t *_raop;
@@ -322,7 +324,9 @@ static Wireless *gNet; // c'è solo se il Wi-Fi è scelto o può servire
     CFAbsoluteTime _lastBig, _lastFrame;
 }
 static void Nothing(void *c) {}
-static double NoVolume(void *c) { return -144; }
+static volatile float gGain = 1;
+static double FirstVolume(void *c) { return -10; } // da -30 (minimo) a 0
+static void Volume(void *c, float db) { gGain = db < -100 ? 0 : powf(10, db / 20); }
 static void NoReset(void *c, int reason) {}
 static void NoVideoReset(void *c, reset_type_t type) {}
 static void NoLog(void *c, int level, const char *message) {}
@@ -396,7 +400,7 @@ static void Decoded(void *c, void *frame, OSStatus status, VTDecodeInfoFlags fla
     for (int i = 0; i < sizeof off / sizeof *off; i++) dnssd_set_airplay_features(_dns, off[i], 0);
     raop_callbacks_t cb = {
         .cls = (__bridge void *)self, .video_process = Video, .mirror_video_running = Running, .video_set_codec_and_size = OnlyH264,
-        .audio_process = Audio, .audio_set_client_volume = NoVolume, .audio_flush = Nothing, .audio_stop_coverart_rendering = Nothing,
+        .audio_process = Audio, .audio_set_client_volume = FirstVolume, .audio_set_volume = Volume, .audio_flush = Nothing, .audio_stop_coverart_rendering = Nothing,
         .conn_init = Nothing, .conn_destroy = Nothing, .conn_feedback = Nothing, .conn_reset = NoReset,
         .video_reset = NoVideoReset, .video_flush = Nothing, .video_pause = Nothing, .video_resume = Nothing,
     };
@@ -481,6 +485,10 @@ static void Decoded(void *c, void *frame, OSStatus status, VTDecodeInfoFlags fla
     for (uint32_t i = 0; i < n; i++) // 'aapl': lo schermo creato da AirPlay
         if (CGDisplayVendorNumber(ids[i]) == 'aapl' && CGDisplayPixelsWide(ids[i]) == _w && CGDisplayPixelsHigh(ids[i]) == _h) return ids[i];
     return 0;
+}
+- (NSScreen *)screen {
+    for (NSScreen *s in NSScreen.screens) if ([s.deviceDescription[@"NSScreenNumber"] unsignedIntValue] == [self display]) return s;
+    return nil;
 }
 - (CGPoint)origin { return CGDisplayBounds([self display]).origin; }
 - (BOOL)fits:(unsigned)w height:(unsigned)h { return _w == w && _h == h; }
@@ -693,6 +701,161 @@ static void ConnectDisplay(void) {
     for (int i = 0; done && i < 150 && !gScreen.running; i++) usleep(100000); // il collegamento vero e proprio
 }
 
+// --- Schermata iniziale: via Wi-Fi l'iPad mostra poche app grandi; quella scelta lo riempie --------------------------
+static NSPanel *gHome;
+static pid_t gFront;            // app aperta da qui
+static double gVisible;         // altezza libera sopra la tastiera dell'iPad; 0 se è chiusa
+static NSMutableArray *gMoved;  // [finestra, riquadro di prima, se era a tutto schermo]: si rimettono a posto alla fine
+static dispatch_queue_t Desk(void) { // Accessibilità può bloccare per secondi: mai dal thread che disegna
+    static dispatch_queue_t q;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ q = dispatch_queue_create("finestre", 0); gMoved = [NSMutableArray array]; });
+    return q;
+}
+static NSArray *HomeApps(void) {
+    NSArray *chosen = [NSUserDefaults.standardUserDefaults arrayForKey:@"apps"];
+    if (chosen) return chosen;
+    NSMutableArray *found = [NSMutableArray array];
+    for (NSString *name in @[@"org.mozilla.firefox", @"com.apple.Safari", @"com.anthropic.claudefordesktop", @"net.whatsapp.WhatsApp", @"ru.keepcoder.Telegram", @"com.spotify.client"]) {
+        NSURL *app = [NSWorkspace.sharedWorkspace URLForApplicationWithBundleIdentifier:name];
+        if (app) [found addObject:app.path];
+    }
+    return found;
+}
+static void ShowHome(void) {
+    NSScreen *screen = [gScreen screen];
+    if (!screen) return;
+    if (!gHome) {
+        gHome = [[NSPanel alloc] initWithContentRect:screen.frame styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel backing:NSBackingStoreBuffered defer:NO];
+        gHome.level = NSFloatingWindowLevel;
+        gHome.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorStationary;
+        gHome.hidesOnDeactivate = NO;
+        gHome.releasedWhenClosed = NO;
+        gHome.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+        gHome.backgroundColor = [NSColor colorWithWhite:0.11 alpha:1];
+    }
+    NSButton *(^button)(NSString *, NSImage *, SEL, NSString *) = ^(NSString *title, NSImage *image, SEL action, NSString *path) {
+        NSButton *b = [NSButton buttonWithTitle:title image:image ?: [NSImage new] target:NSApp.delegate action:action];
+        b.bordered = NO;
+        b.imagePosition = image ? NSImageAbove : NSNoImage;
+        b.imageScaling = NSImageScaleNone;
+        b.attributedTitle = [[NSAttributedString alloc] initWithString:title attributes:@{NSFontAttributeName : [NSFont systemFontOfSize:16], NSForegroundColorAttributeName : NSColor.whiteColor}];
+        b.contentTintColor = NSColor.whiteColor;
+        b.identifier = path;
+        return b;
+    };
+    NSSize all = screen.frame.size;
+    NSView *view = [[NSView alloc] initWithFrame:(NSRect){{0, 0}, all}];
+    NSButton *outside = button(@"", nil, @selector(hideHome:), nil);
+    outside.frame = view.bounds;
+    outside.accessibilityLabel = L(@"Mostra la scrivania", @"Show the desktop");
+    [view addSubview:outside];
+    NSArray *apps = HomeApps();
+    int n = (int)apps.count + 1, columns = MIN(n, all.width / 220), rows = (n + columns - 1) / columns;
+    double w = 200, h = MIN(190, (all.height - 90) / rows), left = (all.width - columns * w) / 2, top = (all.height + rows * h) / 2 + 20;
+    for (int i = 0; i < n; i++) {
+        NSString *path = i < n - 1 ? apps[i] : nil;
+        NSImage *icon = path ? [NSWorkspace.sharedWorkspace iconForFile:path] : Symbol(@"plus.app", 64, NSFontWeightLight);
+        if (path) icon.size = NSMakeSize(112, 112);
+        NSButton *b = button(path ? [NSFileManager.defaultManager displayNameAtPath:path].stringByDeletingPathExtension : L(@"Aggiungi", @"Add"), icon, path ? @selector(openTile:) : @selector(addTile:), path);
+        b.frame = NSMakeRect(left + i % columns * w, top - (i / columns + 1) * h, w, h);
+        if (path) {
+            b.menu = [NSMenu new];
+            NSMenuItem *item = [b.menu addItemWithTitle:L(@"Togli da qui", @"Remove from here") action:@selector(removeTile:) keyEquivalent:@""];
+            item.representedObject = path;
+        }
+        [view addSubview:b];
+    }
+    NSTextField *note = [NSTextField labelWithString:L(@"Tieni premuta un'app per toglierla. Tocca fuori per vedere la scrivania.", @"Touch and hold an app to remove it. Tap outside to see the desktop.")];
+    note.textColor = NSColor.secondaryLabelColor;
+    note.alignment = NSTextAlignmentCenter;
+    note.frame = NSMakeRect(0, 24, all.width, 20);
+    [view addSubview:note];
+    gHome.contentView = view;
+    [gHome setFrame:screen.frame display:YES];
+    [gHome orderFrontRegardless];
+}
+
+static CGRect Frame(AXUIElementRef w) {
+    CGRect r = CGRectNull;
+    CFTypeRef p = NULL, z = NULL;
+    AXUIElementCopyAttributeValue(w, kAXPositionAttribute, &p);
+    AXUIElementCopyAttributeValue(w, kAXSizeAttribute, &z);
+    if (p && z) { r = CGRectZero; AXValueGetValue(p, kAXValueTypeCGPoint, &r.origin); AXValueGetValue(z, kAXValueTypeCGSize, &r.size); }
+    if (p) CFRelease(p);
+    if (z) CFRelease(z);
+    return r;
+}
+static void SetFrame(AXUIElementRef w, CGRect r) {
+    id p = CFBridgingRelease(AXValueCreate(kAXValueTypeCGPoint, &r.origin)), z = CFBridgingRelease(AXValueCreate(kAXValueTypeCGSize, &r.size));
+    AXUIElementSetAttributeValue(w, kAXPositionAttribute, (__bridge CFTypeRef)p); // prima lo schermo giusto, o macOS limita la misura
+    AXUIElementSetAttributeValue(w, kAXSizeAttribute, (__bridge CFTypeRef)z);
+    AXUIElementSetAttributeValue(w, kAXPositionAttribute, (__bridge CFTypeRef)p);
+}
+// Spazio per la finestra sull'iPad, contato dall'alto come fa Accessibilità.
+static CGRect Room(void) {
+    __block CGRect r = CGRectNull;
+    dispatch_sync(dispatch_get_main_queue(), ^{
+        NSScreen *s = [gScreen screen];
+        if (!s) return;
+        double zero = NSMaxY(NSScreen.screens[0].frame);
+        r = s.visibleFrame;
+        r.origin.y = zero - NSMaxY(s.visibleFrame);
+        if (gVisible) r.size.height = gVisible - (NSMaxY(s.frame) - NSMaxY(s.visibleFrame));
+    });
+    return r;
+}
+static BOOL Flag(AXUIElementRef w, CFStringRef name) {
+    CFTypeRef v = NULL;
+    AXUIElementCopyAttributeValue(w, name, &v);
+    return [CFBridgingRelease(v) isEqual:@YES];
+}
+// Mette sull'iPad la finestra dell'app aperta. Da Desk(). seconds: quanto aspettare che la finestra compaia.
+static void Fill(double seconds) {
+    id app = gFront ? CFBridgingRelease(AXUIElementCreateApplication(gFront)) : nil;
+    for (double t = 0; app && t <= seconds; t += 0.2) {
+        id w = nil;
+        for (NSString *k in @[@"AXFocusedWindow", @"AXMainWindow", @"AXWindows"]) if ((w = Children((__bridge AXUIElementRef)app, (__bridge CFStringRef)k).firstObject)) break;
+        CGRect room = Room();
+        if (CGRectIsNull(room)) return;
+        if (!w) { usleep(200000); continue; }
+        AXUIElementRef window = (__bridge AXUIElementRef)w;
+        BOOL full = Flag(window, CFSTR("AXFullScreen"));
+        if (full) { AXUIElementSetAttributeValue(window, CFSTR("AXFullScreen"), kCFBooleanFalse); sleep(1); }
+        if (Flag(window, kAXMinimizedAttribute)) AXUIElementSetAttributeValue(window, kAXMinimizedAttribute, kCFBooleanFalse);
+        BOOL known = NO;
+        for (NSArray *m in gMoved) known = known || CFEqual((__bridge CFTypeRef)m[0], window);
+        if (!known) [gMoved addObject:@[w, [NSValue valueWithRect:Frame(window)], @(full)]];
+        SetFrame(window, room);
+        dispatch_async(dispatch_get_main_queue(), ^{ [gHome orderOut:nil]; });
+        return;
+    }
+}
+static void PutBack(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{ [gHome orderOut:nil]; });
+    dispatch_async(Desk(), ^{
+        for (NSArray *m in gMoved) {
+            SetFrame((__bridge AXUIElementRef)m[0], [m[1] rectValue]);
+            if ([m[2] boolValue]) AXUIElementSetAttributeValue((__bridge AXUIElementRef)m[0], CFSTR("AXFullScreen"), kCFBooleanTrue);
+        }
+        [gMoved removeAllObjects];
+        gFront = 0;
+        gVisible = 0;
+    });
+}
+static void Type(unsigned c) {
+    CGKeyCode key = c == 8 ? 51 : c == 13 ? 36 : c == 32 ? 49 : 0;
+    UniChar u[2] = {c, 0};
+    if (c > 0xffff) { u[0] = 0xd800 + ((c - 0x10000) >> 10); u[1] = 0xdc00 + ((c - 0x10000) & 0x3ff); }
+    for (int down = 1; down >= 0; down--) {
+        CGEventRef e = CGEventCreateKeyboardEvent(NULL, key, down);
+        if (!key) CGEventKeyboardSetUnicodeString(e, c > 0xffff ? 2 : 1, u);
+        CGEventSetFlags(e, 0);
+        CGEventPost(kCGHIDEventTap, e);
+        CFRelease(e);
+    }
+}
+
 // --- Tocchi sull'iPad -> mouse del Mac ------------------------------------------------------
 static const char *gClose; // gesto che chiude quello in corso, se il collegamento cade a metà
 
@@ -744,6 +907,9 @@ static void Touch(const char *gesture, CGPoint origin) {
     static int scrolling; // 1 dita sullo schermo, 2 inerzia
     char k; double x, y, a, b;
     if (sscanf(gesture, "%c,%lf,%lf,%lf,%lf", &k, &x, &y, &a, &b) != 5) return;
+    if (k == 't') { Type(x); return; }
+    if (k == 'h') { dispatch_async(dispatch_get_main_queue(), ^{ gHome.visible ? [gHome orderOut:nil] : ShowHome(); }); return; }
+    if (k == 'k') { dispatch_async(Desk(), ^{ gVisible = x; Fill(0); }); return; }
     __block CGPoint p = CGPointMake(origin.x + round(x), origin.y + round(y));
     void (^post)(CGEventType, CGMouseButton) = ^(CGEventType type, CGMouseButton button) {
         CGEventRef e = CGEventCreateMouseEvent(NULL, type, p, button);
@@ -876,6 +1042,7 @@ static void Touch(const char *gesture, CGPoint origin) {
 }
 // Aggancia l'icona «Mac» aperta sull'iPad. Le pagine di Safari non vengono toccate.
 - (BOOL)attach {
+    if (_page) return !_dead;
     if (![self rpc:@"_rpc_reportIdentifier:" args:@{}] || ![self rpc:@"_rpc_getConnectedApplications:" args:@{}]) return NO;
     Status(@"hand.tap.fill", NSColor.systemOrangeColor, L(@"Tocca «Mac» sull'iPad", @"Tap “Mac” on the iPad"),
         L(@"L'icona è nella schermata Home.", @"The icon is on the Home screen."), L(@"Aggiungi l'icona…", @"Add the Icon…"), @selector(addIcon:));
@@ -1173,7 +1340,7 @@ static uint8_t MuLaw(int v) {
 }
 - (void)play:(const int16_t *)pcm frames:(unsigned)n at:(double)at {
     NSMutableData *d = [NSMutableData dataWithLength:n * 2];
-    for (unsigned i = 0; i < n * 2; i++) ((uint8_t *)d.mutableBytes)[i] = MuLaw(pcm[i]);
+    for (unsigned i = 0; i < n * 2; i++) ((uint8_t *)d.mutableBytes)[i] = MuLaw(pcm[i] * gGain);
     dispatch_async(_queue, ^{
         double next = self->_soundAt + self->_sound.length / 88200.;
         if (self->_sound.length && fabs(next - at) > 0.005) [self ship]; // macOS non manda i silenzi: qui c'è un buco
@@ -1210,6 +1377,21 @@ static NSString *const kPage =
      "var cs=document.getElementsByTagName('canvas');for(var k=0;k<2;k++)cs[k].style.cssText='position:absolute;left:0;top:0;-webkit-transform:translateZ(0);z-index:'+(1-k);"
      "window.C=cs[0].getContext('2d');window.Y=cs[1].getContext('2d');"
      "window.size=function(){cs[0].width=cs[1].width=innerWidth;cs[0].height=cs[1].height=innerHeight};"
+     // Via Wi-Fi, sul bordo destro: schermata iniziale e tastiera. iOS apre la tastiera solo da un tocco diretto, quindi il
+     // pulsante sta qui. K tiene sempre "xx": da come cambia si capisce cosa hai scritto o cancellato.
+     "function bar(){var b=document.createElement('div');b.style.cssText='position:absolute;right:0;top:'+(innerHeight/2-54)+'px;width:48px;height:108px;background:rgba(35,35,40,.6);border-radius:14px 0 0 14px;z-index:9;-webkit-transform:translateZ(0)';"
+     "b.innerHTML='<svg width=48 height=54 fill=none stroke=#fff stroke-width=2><path d=M13,28L24,18L35,28M16,26V38H32V26 /></svg><svg width=48 height=54 fill=none stroke=#fff stroke-width=2><path d=M11,17H37V35H11ZM15,22H17M20,22H22M25,22H27M30,22H33M15,26H17M20,26H22M25,26H27M30,26H33M18,31H30 /></svg>';"
+     "K=document.createElement('textarea');K.value='xx';K.setAttribute('autocapitalize','off');K.setAttribute('autocorrect','off');K.setAttribute('spellcheck','false');"
+     "K.style.cssText='position:absolute;left:0;top:0;width:1px;height:1px;padding:0;border:0;opacity:0;font-size:16px';document.body.appendChild(K);document.body.appendChild(b);var y=0,moved=0;"
+     "b.ontouchstart=function(e){e.preventDefault();e.stopPropagation();y=e.touches[0].pageY;moved=0};"
+     "b.ontouchmove=function(e){e.preventDefault();e.stopPropagation();var d=e.touches[0].pageY-y;if(!moved&&Math.abs(d)<12)return;moved=1;y+=d;b.style.top=Math.max(0,Math.min(innerHeight-108,parseFloat(b.style.top)+d))+'px'};"
+     "b.ontouchend=function(e){e.preventDefault();e.stopPropagation();sound();if(moved)return;if(y-parseFloat(b.style.top)<54)add('h',0,0);else if(W.kb)K.blur();else K.focus()};"
+     "K.oninput=function(){var v=K.value,n=0;while(n<2&&v[n]=='x')n++;for(var j=n;j<2;j++)add('t',8,0);for(j=n;j<v.length;j++){var c=v.charCodeAt(j);"
+     "if(c>=55296&&c<56320)c=(c-55296)*1024+v.charCodeAt(++j)-56320+65536;add('t',c==10?13:c,0)}K.value='xx';K.setSelectionRange(2,2)};"
+     "K.onfocus=function(){W.kb=1;K.setSelectionRange(2,2);setTimeout(function(){scrollTo(0,0);if(W.kb)add('k',C.canvas.height-(C.canvas.width<C.canvas.height?313:407),0)},350)};" // altezza della tastiera di iOS 9
+     "K.onblur=function(){W.kb=0;scrollTo(0,0);add('k',0,0)};window.onorientationchange=function(){K.blur()}}"
+     "function sound(){if(W.snd&&!window.X){X=new webkitAudioContext;var q=X.createBufferSource();q.buffer=X.createBuffer(1,1,44100);q.connect(X.destination);q.start(0)}}"
+     "if(window.W){W.kb=0;if(W.use)bar()}"
      // E = gesti da consegnare al Mac [tipo,x,y,a,b]: c clic, r destro, d/m/u trascina, s scorri di a,b, i inerzia, e fine
      // scorrimento, p terzo dito appoggiato, w tre dita (a: 1 sinistra, 2 destra, 3 su, 4 giù), una volta per gesto.
      // Il primo gesto in coda sveglia il Mac con un messaggio della console: nessuno deve chiedere di continuo.
@@ -1231,12 +1413,12 @@ static NSString *const kPage =
      "if(t.g=='m')add('m',p.x,p.y);"
      "if(t.g=='s'){if(!t.on&&(a*a+b*b<16||Date.now()-t.s<40))return;t.on=1;add('s',p.x,p.y,a,b)}"
      "t.x=p.x;t.y=p.y;if(t.g=='w'&&!t.on)swipe(35)};"
-     "document.ontouchend=document.ontouchcancel=function(e){if(window.W&&W.snd&&!window.X){X=new webkitAudioContext;var q=X.createBufferSource();q.buffer=X.createBuffer(1,1,44100);q.connect(X.destination);q.start(0)}if(!t)return;clearTimeout(t.h);var g=t.g,x=t.x,y=t.y,v=t.v.length?speed():{x:0,y:0};"
+     "document.ontouchend=document.ontouchcancel=function(e){if(window.W)sound();if(!t)return;clearTimeout(t.h);var g=t.g,x=t.x,y=t.y,v=t.v.length?speed():{x:0,y:0};"
      "if(!g)add('c',x,y);if(g=='m')add('u',x,y);"
      "if(g=='w'){if(!t.on)swipe(12);if(!t.on)add('e',0,0)}" // un colpetto corto, o un dito alzato prima degli altri
      "if(g=='s'&&t.on){if(Math.abs(v.x)+Math.abs(v.y)<.15)add('e',0,0);else roll=setInterval(function(){add('i',x,y,v.x*16,v.y*16);v.x*=.955;v.y*=.955;"
      "if(Math.abs(v.x)+Math.abs(v.y)<.03)stop()},16)}t=null};"
-     "window.R=function(){return innerWidth+'x'+innerHeight+'x'+D+E.splice(0).map(function(e){return';'+e[0]+','+e.slice(1).map(function(n){return n.toFixed(3)})}).join('')};"
+     "window.R=function(){var c=window.W&&W.kb&&C.canvas;return(c?c.width+'x'+c.height:innerWidth+'x'+innerHeight)+'x'+D+E.splice(0).map(function(e){return';'+e[0]+','+e.slice(1).map(function(n){return n.toFixed(3)})}).join('')};"
      // U(spostamento, x, y, jpeg, ...): un aggiornamento. Si disegna tutto insieme quando le sue immagini sono pronte, in
      // ordine (Q). D = aggiornamenti disegnati. L'iPad ha 512 MB: le immagini si riusano (P) e passano da Blob revocati,
      // perché con gli URL data: la memoria finisce in due minuti. Uno spostamento si compone sul canvas nascosto Y, che poi
@@ -1311,17 +1493,18 @@ static BOOL Locked(void) {
     NSDictionary *session = CFBridgingRelease(CGSessionCopyCurrentDictionary());
     return CGDisplayIsAsleep(CGMainDisplayID()) || [session[@"CGSSessionScreenIsLocked"] boolValue];
 }
-static void Mirror(AMDevice device, Link *web) {
+// SÌ se l'iPad è stato girato: va richiamato con lo stesso collegamento.
+static BOOL Mirror(AMDevice device, Link *web) {
+    static BOOL greeted; // schermata iniziale già mostrata per questo passaggio al Wi-Fi
     BOOL over = web == gNet;
     if (![web attach]) {
-        if (over) return;
-        Status(@"gearshape.fill", NSColor.systemOrangeColor, L(@"Attiva Ispettore web", @"Turn on Web Inspector"),
+        if (!over) Status(@"gearshape.fill", NSColor.systemOrangeColor, L(@"Attiva Ispettore web", @"Turn on Web Inspector"),
             L(@"Sull'iPad: Impostazioni › Safari › Avanzate.", @"On the iPad: Settings › Safari › Advanced."), nil, NULL);
-        return;
+        return NO;
     }
-    if (![web run:[NSString stringWithFormat:@"if(window.W)W.use=%d;%@", over, kPage]]) return;
+    if (![web run:[NSString stringWithFormat:@"if(window.W)W.use=%d;%@", over, kPage]]) return NO;
     if (!over) sleep(1); // Safari assesta la dimensione visibile dopo aver letto il viewport
-    if (![web run:@"size()"] || !web.width) return;
+    if (![web run:@"size()"] || !web.width) return NO;
     unsigned w = web.width, h = web.height;
     if (gScreen && ![gScreen fits:w height:h]) { [gScreen close]; gScreen = nil; }
     if (!gScreen) {
@@ -1329,19 +1512,31 @@ static void Mirror(AMDevice device, Link *web) {
         if (!gScreen) {
             Status(@"exclamationmark.triangle.fill", NSColor.systemRedColor, L(@"Lo schermo non parte", @"The display won't start"),
                 L(@"Chiudi e riapri l'app.", @"Quit and reopen the app."), nil, NULL);
-            return;
+            return NO;
         }
         sleep(1); // il tempo di comparire nell'elenco di macOS
     }
     [gScreen redrawAll];
+    if (!over) UseSpeaker(NO);
+    else dispatch_async(Desk(), ^{ // dopo una rotazione o una caduta: di nuovo a misura
+        gVisible = 0;
+        for (int i = 0; i < 100 && !gScreen.running; i++) usleep(200000);
+        sleep(1); // macOS sistema lo schermo nuovo
+        dispatch_async(dispatch_get_main_queue(), ^{ if (gHome.visible) ShowHome(); });
+        Fill(0);
+    });
     unsigned sent = 0, updates = 0; size_t bytes = 0;
     int tries = 3; // tentativi di collegamento; 0 se l'hai scollegato tu, per non insistere
     BOOL up = YES, was = NO;
-    CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent(), ipad = 0, invited = 0;
+    CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent(), ipad = 0, invited = 0, turned = 0;
     NSString *trouble = nil;
-    // esce se il cavo si stacca, la pagina si chiude o l'iPad viene ruotato: il chiamante riprova da capo
-    while (up && !gQuit && web.width == w && web.height == h && !(over && !gWifi)) @autoreleasepool {
+    BOOL again = NO;
+    // esce se il cavo si stacca, la pagina si chiude o l'iPad viene girato: il chiamante riprova da capo
+    while (up && !gQuit && !(over && !gWifi)) @autoreleasepool {
         gSeen = CFAbsoluteTimeGetCurrent();
+        if (web.width == w && web.height == h) turned = 0;
+        else if (!turned) turned = gSeen;
+        else if ((again = gSeen - turned > 1)) break; // girato davvero, non mentre lo porti in giro
         // il cavo dà alla pagina le chiavi per il Wi-Fi e continua a disegnare finché il Wi-Fi non è pronto
         if (!over && (gWifi || gAuto)) {
             if (!gNet) gNet = [Wireless new];
@@ -1378,6 +1573,7 @@ static void Mirror(AMDevice device, Link *web) {
             continue;
         }
         was = YES;
+        if (over && !greeted) { greeted = YES; dispatch_async(dispatch_get_main_queue(), ^{ ShowHome(); }); }
         if (over && gSound != gSpeaker) {
             UseSpeaker(gSound);
             up = [web run:[NSString stringWithFormat:@"W.snd=%d", gSound]];
@@ -1392,7 +1588,7 @@ static void Mirror(AMDevice device, Link *web) {
         CFAbsoluteTime t1 = CFAbsoluteTimeGetCurrent();
         if (js) { sent++; updates++; bytes += web.blobs.length ?: js.length * 3 / 4; }
         up = [web run:js ?: @""];
-        while (up && (int)(sent - web.drawn) > 1 && web.width == w) up = [web wait]; // aspetta l'iPad: meglio saltare che accumulare ritardo
+        while (up && (int)(sent - web.drawn) > 1) up = [web wait]; // aspetta l'iPad: meglio saltare che accumulare ritardo
         CFAbsoluteTime t = CFAbsoluteTimeGetCurrent();
         if (js) ipad += t - t1;
         if (getenv("IPAD2_LOG") && t - t0 > 2) {
@@ -1402,14 +1598,20 @@ static void Mirror(AMDevice device, Link *web) {
         }
     }
     if (gClose) Touch(gClose, [gScreen origin]); // mai lasciare il mouse premuto
-    if (over) UseSpeaker(NO);
     BOOL left = over && !gWifi;
+    if (over && (gQuit || left)) { // se il Wi-Fi cade per poco no: il suono partirebbe all'improvviso dal Mac
+        UseSpeaker(NO);
+        greeted = NO;
+        PutBack();
+        dispatch_sync(Desk(), ^{});
+    }
     if (up && (gQuit || left)) [web run:[NSString stringWithFormat:@"document.body.innerHTML='<p style=\"color:#888;font:24px sans-serif;text-align:center;padding-top:35%%\">%@</p>'%@",
         // via Wi-Fi il Mac non può spegnere lo schermo dell'iPad, che a batteria si scaricherebbe
         !over ? L(@"Apri «iPad 2» sul Mac", @"Open “iPad 2” on the Mac") : gQuit ? L(@"Scollegato. Premi il tasto in alto per spegnere lo schermo.", @"Disconnected. Press the top button to turn the screen off.") :
         L(@"Collega il cavo per continuare", @"Plug in the cable to continue"), gQuit || !gAuto ? @";if(window.W)W.quit()" : @""]];
     AMDevice d = device ?: gDevice;
     if (up && gQuit && d && (device || !AMDeviceConnect(d))) Ask(d, CFSTR("com.apple.mobile.diagnostics_relay"), @{@"Request" : @"Sleep"}); // schermo spento, come il tasto in alto
+    return up && again;
 }
 
 // Mai toccare altri iPhone o iPad collegati. Appena rilevato può essere occupato: si riprova per un po'.
@@ -1436,7 +1638,7 @@ static void Loop(void) {
     for (int i = 0; i < 20 && !gDevice && !gQuit; i++) usleep(100000); // se è già attaccato si trova subito: niente avviso inutile
     for (; !gQuit; sleep(gWifi && gNet.ready ? 0 : 1)) @autoreleasepool {
         if (gScreen && CFAbsoluteTimeGetCurrent() - gSeen > (gWifi ? 30 : 10)) { [gScreen close]; gScreen = nil; } // le finestre tornano sul Mac
-        if (gWifi && gNet.ready) { Mirror(NULL, gNet); continue; }
+        if (gWifi && gNet.ready) { while (Mirror(NULL, gNet)) {} continue; }
         if (!gWifi && !gAuto && gNet) { [gNet close]; gNet = nil; } // nessuna porta aperta se non serve
         AMDevice d = gDevice;
         if (!d && gWifi && gNet) {
@@ -1457,7 +1659,7 @@ static void Loop(void) {
             void *c = StartService(d, CFSTR("com.apple.webinspector"));
             if (c) {
                 Inspector *web = [[Inspector alloc] initWithConnection:c];
-                Mirror(d, web);
+                while (Mirror(d, web)) {}
                 [web stop];
                 AMDServiceConnectionInvalidate(c);
             }
@@ -1502,6 +1704,38 @@ static void Loop(void) {
     gSound = sender.selectedSegment;
     [NSUserDefaults.standardUserDefaults setBool:gSound forKey:@"sound"];
     [gScreen wake];
+}
+- (void)hideHome:(id)sender { [gHome orderOut:nil]; }
+- (void)openTile:(NSButton *)sender {
+    NSWorkspaceOpenConfiguration *how = [NSWorkspaceOpenConfiguration configuration];
+    [NSWorkspace.sharedWorkspace openApplicationAtURL:[NSURL fileURLWithPath:sender.identifier] configuration:how completionHandler:^(NSRunningApplication *app, NSError *e) {
+        if (app) dispatch_async(Desk(), ^{ gFront = app.processIdentifier; Fill(8); });
+    }];
+}
+- (void)saveApps:(NSArray *)apps {
+    [NSUserDefaults.standardUserDefaults setObject:apps forKey:@"apps"];
+    ShowHome();
+}
+- (void)removeTile:(NSMenuItem *)sender {
+    NSMutableArray *apps = [HomeApps() mutableCopy];
+    [apps removeObject:sender.representedObject];
+    [self saveApps:apps];
+}
+- (void)addTile:(id)sender {
+    NSOpenPanel *panel = [NSOpenPanel openPanel];
+    panel.directoryURL = [NSURL fileURLWithPath:@"/Applications"];
+    panel.allowedContentTypes = @[UTTypeApplicationBundle];
+    panel.allowsMultipleSelection = YES;
+    panel.prompt = L(@"Aggiungi", @"Add");
+    panel.level = NSModalPanelWindowLevel;
+    [NSApp activate];
+    [panel beginWithCompletionHandler:^(NSModalResponse answer) {
+        NSMutableArray *apps = [HomeApps() mutableCopy];
+        if (answer == NSModalResponseOK) for (NSURL *u in panel.URLs) if (![apps containsObject:u.path]) [apps addObject:u.path];
+        [self saveApps:apps];
+    }];
+    NSRect where = [gScreen screen].visibleFrame;
+    if (where.size.width) [panel setFrame:NSInsetRect(where, 60, 60) display:YES]; // si sceglie dall'iPad
 }
 - (void)openSettings:(id)sender {
     [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:@"x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"]];

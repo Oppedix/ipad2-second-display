@@ -12,7 +12,7 @@ all: build/airplay.a
 	cp icona.icns Mac.mobileconfig "$(APP)/Contents/Resources/"
 	clang -fobjc-arc -O2 -Wall -Iuxplay ipad2.m build/airplay.a -o "$(BIN)" $(BREW)/openssl@3/lib/libcrypto.a \
 		$(BREW)/libplist/lib/libplist-2.0.a -framework AppKit -framework AudioToolbox -framework CoreAudio -framework CoreMedia \
-		-framework CoreVideo -framework ImageIO -framework Network -framework Symbols -framework VideoToolbox
+		-framework CoreVideo -framework ImageIO -framework Network -framework Symbols -framework UniformTypeIdentifiers -framework VideoToolbox
 	codesign -fs "$(or $(SIGN),-)" "$(APP)"
 
 build/airplay.a: $(OBJ)
